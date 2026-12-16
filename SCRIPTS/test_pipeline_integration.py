@@ -137,6 +137,15 @@ class PackTests(Corpus):
             row = db.execute("SELECT title,status FROM videos WHERE youtube_id='01234567890'").fetchone()
             self.assertEqual(tuple(row), ("l'été [SEP] & hiver", "PENDING"))
 
+    def test_bare_channel_uses_video_tab_for_catchup(self):
+        self.update("ALTER TABLE channels ADD COLUMN yt_url TEXT")
+        channel = "https://www.youtube.com/channel/UC" + "a" * 22
+        with core.closing_database(core.connect(self.db)) as db:
+            db.execute("UPDATE channels SET yt_url=?", (channel + "/",))
+        with patch.object(core, "run_yt", return_value='{"entries":[]}') as yt, patch.object(core.time, "sleep"):
+            core.discover(self.runtime, "Test", playlist_only=True)
+            self.assertEqual(yt.call_args.args[2][-1], channel + "/videos")
+
     def test_members_not_retried(self):
         self.update("UPDATE videos SET transcript=NULL,status='PENDING'")
         with patch.object(core, "run_yt", side_effect=RuntimeError("members_only")) as mock, patch.object(core.time, "sleep"):

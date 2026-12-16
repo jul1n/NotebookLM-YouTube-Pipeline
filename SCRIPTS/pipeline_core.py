@@ -901,6 +901,10 @@ def discover(runtime, channel=None, playlist_limit=50, *, playlist_only=False):
                     "www.youtube.com", "youtube.com", "m.youtube.com", "music.youtube.com"
                 } or any(c.isspace() for c in url):
                     raise ValueError(f"URL YouTube invalide pour la chaîne {chan['prefix']}")
+                # A bare channel URL can return tab playlists instead of video IDs.
+                path = parts.path.rstrip("/")
+                if re.fullmatch(r"/(?:channel/UC[A-Za-z0-9_-]{22}|@[^/]+|(?:c|user)/[^/]+)", path):
+                    url = parts._replace(path=path + "/videos").geturl()
                 output = run_yt(runtime, db, ["--flat-playlist", "--playlist-end", str(playlist_limit),
                                               "--dump-single-json", "--", url])
                 info = json.loads(output)
