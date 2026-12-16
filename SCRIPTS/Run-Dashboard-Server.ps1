@@ -1,4 +1,4 @@
-# Run-Dashboard-Server.ps1 (v15.0 Pro Edition)
+﻿# Run-Dashboard-Server.ps1 (v15.0 Pro Edition)
 # Serveur HTTP local pour recherche Full-Text ultra-rapide.
 
 $PSScriptDir = Split-Path $PSCommandPath -Parent
@@ -22,10 +22,45 @@ function Send-Response($Context, $Content, $ContentType = "text/html") {
     $Context.Response.Close()
 }
 
-function Invoke-Sqlite-Json($Query) {
-    $res = & $Sqlite -header -json $DbFile "$Query" 2>$null
-    if ($res) { return ($res -join "") }
+function Invoke-Sqlite-Search($FtsQuery) {
+    $py = @'
+import json, sqlite3, sys
+from pathlib import Path
+db_path, q = Path(sys.argv[1]), sys.argv[2]
+conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=10)
+conn.row_factory = sqlite3.Row
+rows = conn.execute("""
+    SELECT v.youtube_id, v.title, v.upload_date, v.duration, c.prefix as channel,
+           snippet(videos_fts, 2, '<b>', '</b>', '...', 64) as transcript_snippet
+    FROM videos_fts f
+    JOIN videos v ON f.rowid = v.id
+    JOIN channels c ON v.channel_id = c.id
+    WHERE videos_fts MATCH ?
+    ORDER BY rank
+    LIMIT 100
+""", (q,)).fetchall()
+conn.close()
+print(json.dumps([dict(r) for r in rows], ensure_ascii=False))
+'@
+    $res = & python -c $py $DbFile $FtsQuery 2>$null
+    if ($LASTEXITCODE -eq 0 -and $res) { return ($res -join "") }
     return "[]"
+}
+
+function Invoke-Sqlite-Transcript($VideoId) {
+    $py = @'
+import sqlite3, sys
+from pathlib import Path
+db_path, vid = Path(sys.argv[1]), sys.argv[2]
+conn = sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=10)
+row = conn.execute("SELECT transcript FROM videos WHERE youtube_id = ?", (vid,)).fetchone()
+conn.close()
+if row and row[0]:
+    sys.stdout.write(row[0])
+'@
+    $res = & python -c $py $DbFile $VideoId 2>$null
+    if ($LASTEXITCODE -eq 0 -and $res) { return ($res -join "`n") }
+    return ""
 }
 
 Write-Host "`n--- SERVEUR DASHBOARD PRO LANCE ---" -ForegroundColor Cyan
@@ -48,16 +83,8 @@ try {
                 $query = $query -replace "[^\p{L}\p{N}\s]", ""
                 $query = ((@($query -split '\s+' | Where-Object { $_ }) | ForEach-Object { '"' + $_ + '"*' }) -join ' AND ')
                 if (!$query) { Send-Response $Context "[]" "application/json"; continue }
-                # Recherche Pro avec FTS5 (High Performance)
-                $sql = "SELECT v.youtube_id, v.title, v.upload_date, v.duration, c.prefix as channel, 
-                               snippet(videos_fts, 2, '<b>', '</b>', '...', 64) as transcript_snippet
-                        FROM videos_fts f
-                        JOIN videos v ON f.rowid = v.id
-                        JOIN channels c ON v.channel_id = c.id
-                        WHERE videos_fts MATCH '$query'
-                        ORDER BY rank
-                        LIMIT 100;"
-                $results = Invoke-Sqlite-Json $sql
+                # Recherche Pro avec FTS5 (requête paramétrée, lecture seule)
+                $results = Invoke-Sqlite-Search $query
                 Send-Response $Context $results "application/json"
             } else {
                 Send-Response $Context "[]" "application/json"
@@ -67,9 +94,8 @@ try {
         elseif ($Path -eq "/api/transcript") {
             $id = $Request.QueryString["id"]
             if ($id -match '^[a-zA-Z0-9_-]{11}$') {
-                $sql = "SELECT transcript FROM videos WHERE youtube_id = '$id';"
-                $res = & $Sqlite $DbFile $sql 2>$null
-                Send-Response $Context ($res -join "`n") "text/plain"
+                $res = Invoke-Sqlite-Transcript $id
+                Send-Response $Context $res "text/plain"
             } else {
                 $Context.Response.StatusCode = 400
                 Send-Response $Context "Invalid YouTube ID" "text/plain"
@@ -90,7 +116,7 @@ try {
         # API : Purge chirurgicale approuvée
         elseif ($Path -eq "/api/purge") {
             $origin = $Request.Headers['Origin']
-            $sameOrigin = !$origin -or $origin -eq $Request.Url.GetLeftPart([UriPartial]::Authority)
+            $sameOrigin = [bool]$origin -and $origin -eq $Request.Url.GetLeftPart([UriPartial]::Authority)
             if ($Request.HttpMethod -ne 'POST' -or $Request.Headers['X-Pipeline-Action'] -ne 'purge' -or !$sameOrigin) {
                 $Context.Response.StatusCode = 405
                 Send-Response $Context '{"status":"error","message":"POST explicite depuis le dashboard requis."}' 'application/json'

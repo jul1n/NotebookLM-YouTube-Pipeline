@@ -1,4 +1,4 @@
-# MASTER-COMMANDER-v15.ps1
+﻿# MASTER-COMMANDER-v15.ps1
 # Interface de contrôle centralisée pour le Pipeline YouTube Industrial Center.
 
 $ErrorActionPreference = 'Stop'
@@ -47,7 +47,8 @@ while ($true) {
             pwsh -File "$ScriptsDir\Audit-DataHealth.ps1"
             pwsh -File "$ScriptsDir\Industrial_Pipeline_v15_Unified_Sync.ps1"
             if ($LASTEXITCODE -ne 0) { throw 'Synchronisation interrompue' }
-            pwsh -File "$ScriptsDir\Sync-Dashboard-v15.ps1"
+            & python (Join-Path $ScriptsDir 'dashboard_export.py') --root $ProjectRoot
+            if ($LASTEXITCODE -ne 0) { throw 'Mise à jour dashboard interrompue' }
             Write-Host "`n[CONSEIL] : Tout est à jour ! Vous pouvez maintenant ouvrir le Dashboard (Option 6)." -ForegroundColor Yellow
             Write-Host "`nAppuyez sur une touche pour revenir au menu..." -ForegroundColor Gray
             $null = [Console]::ReadKey()
@@ -62,11 +63,11 @@ while ($true) {
             Write-Host "`nNom de la chaîne (Laissez vide pour TOUT synchroniser) : " -NoNewline
             $chan = Read-Host
             if ($chan) {
-                pwsh -File "$ScriptsDir\Industrial_Pipeline_v15_Unified_Sync.ps1"
-            if ($LASTEXITCODE -ne 0) { throw 'Synchronisation interrompue' } -SpecificChannel $chan
+                pwsh -File "$ScriptsDir\Industrial_Pipeline_v15_Unified_Sync.ps1" -SpecificChannel $chan
+                if ($LASTEXITCODE -ne 0) { throw 'Synchronisation interrompue' }
             } else {
                 pwsh -File "$ScriptsDir\Industrial_Pipeline_v15_Unified_Sync.ps1"
-            if ($LASTEXITCODE -ne 0) { throw 'Synchronisation interrompue' }
+                if ($LASTEXITCODE -ne 0) { throw 'Synchronisation interrompue' }
             }
             Write-Host "`n[SUGGESTION] : Synchronisation terminée. Pensez à l'Audit (Option 2) pour valider." -ForegroundColor Yellow
             Write-Host "`nAppuyez sur une touche..."
@@ -114,7 +115,8 @@ while ($true) {
             Start-Sleep -Seconds 3
         }
         "7" {
-            pwsh -File "$ScriptsDir\Sync-Dashboard-v15.ps1"
+            & python (Join-Path $ScriptsDir 'dashboard_export.py') --root $ProjectRoot
+            if ($LASTEXITCODE -ne 0) { throw 'Mise à jour dashboard interrompue' }
             Write-Host "`nDashboard mis à jour." -ForegroundColor Green
             Write-Host "[CONSEIL] : Rafraîchissez votre page (F5) dans votre navigateur." -ForegroundColor Yellow
             Start-Sleep -Seconds 2

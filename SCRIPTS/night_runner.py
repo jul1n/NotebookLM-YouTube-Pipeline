@@ -1,6 +1,6 @@
 """Resumable, one-night maintenance. No media deletion or audio transcription."""
 import argparse
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import gzip
 import hashlib
 import json
@@ -73,7 +73,10 @@ def apply_repairs(runtime,job,progress=lambda value:None):
                 proof={k:v for k,v in candidate.items() if k!='text'}
                 proof.update(before_quality=before,after_quality=after)
                 with db:
-                    changed=db.execute('UPDATE videos SET transcript=? WHERE id=? AND transcript=?',(result,row['id'],text)).rowcount
+                    if core.has_word_count_column(db):
+                        changed=db.execute('UPDATE videos SET transcript=?, word_count=? WHERE id=? AND transcript=?',(result,core.count_words(result),row['id'],text)).rowcount
+                    else:
+                        changed=db.execute('UPDATE videos SET transcript=? WHERE id=? AND transcript=?',(result,row['id'],text)).rowcount
                     if changed:
                         db.execute('INSERT INTO pipeline_revisions(job_id,youtube_id,before_sha,after_sha,original_gzip,old_metadata,proof,changed_at) VALUES(?,?,?,?,?,?,?,?)',
                                    (job,ident,original_sha,result_sha,str(raw_path),json.dumps(dict(old)) if old else None,json.dumps(proof,ensure_ascii=False),core.now()))
@@ -112,7 +115,7 @@ class NightJob:
         self.state_path=self.path/'STATE.json'
         self.state=json.loads(self.state_path.read_text(encoding='utf-8')) if self.state_path.exists() else dict(
             job_id=self.path.name,status='prepared',stages={},network=dict(calls=0,metadata=0,subtitles=0,discovery=0,last_call=0),
-            channels=['ScienceEtonnante','Fouloscopie','Marc Lou'],deadline='2026-10-31T06:00:00+00:00',created_at=core.now())
+            channels=['ScienceEtonnante','Fouloscopie','Marc Lou'],deadline=(datetime.now(timezone.utc)+timedelta(hours=8)).isoformat(),created_at=core.now())
         self.save()
 
     def save(self):
@@ -148,6 +151,8 @@ class NightJob:
         try:
             return original(runtime,db,['--retries','0','--fragment-retries','0','--extractor-retries','0',*args],ident)
         except (RuntimeError,ValueError,OSError) as error:
+            if ident and 'members_only' in str(error):
+                raise  # Let core.sync handle this terminal status without a network retry.
             # NetworkStop bypasses sync's handler, so persist the attempted ID here.
             paused=db.execute("SELECT value FROM pipeline_control WHERE key='youtube_pause_until'").fetchone()
             if ident and (not paused or paused[0]<=core.now()):
@@ -219,7 +224,7 @@ class NightJob:
         return dict(manifest=str(self.runtime.root/'assets/packs/manifest.json'))
 
     def report(self):
-        text='# Programme de la nuit du 31 octobre 2026\n\n'
+        text=f"# Programme de maintenance ({self.state.get('created_at', core.now())[:10]})\n\n"
         text+=f"État : **{self.state['status']}**. Dernière mise à jour UTC : {self.state['updated_at']}.\n\n"
         text+='Aucun audio, aucune suppression de média. Budget local : 10 Go. Arrêt du réseau au premier échec ou HTTP 429 ; aucune nouvelle tentative cette nuit après blocage.\n\n'
         for stage,value in self.state['stages'].items():

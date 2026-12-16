@@ -102,6 +102,8 @@ class ParallelJob:
         self.reserve_request(kind,ident,self.local.worker)
         try:return self.original_run(runtime,db,['--retries','0','--fragment-retries','0','--extractor-retries','0',*args],ident)
         except RuntimeError as error:
+            if ident and 'members_only' in str(error):
+                raise  # Let core.sync handle this terminal status without a network retry.
             if str(error).startswith('YouTube suspendu'):raise SharedPause() from error
             with core.closing_database(core.connect(runtime.db,True)) as check:row=check.execute('SELECT status FROM videos WHERE youtube_id=?',(ident,)).fetchone()
             if not row or row[0]!='ERR_429_BLOCK':

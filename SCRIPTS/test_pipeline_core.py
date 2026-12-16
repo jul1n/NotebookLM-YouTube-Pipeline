@@ -420,7 +420,7 @@ class PipelineTest(unittest.TestCase):
         (global_folder/'global.txt').write_text('global')
         with core.closing_database(core.connect(self.dbpath)) as db:
             db.execute("UPDATE videos SET transcript='Bonjour le monde'")
-        core.packs(self.runtime,200000,'Test')
+        core.packs(self.runtime, channel='Test')
         self.assertEqual((global_folder/'global.txt').read_text(),'global')
         self.assertEqual(len(list((self.root/'assets'/'pilot-packs').rglob('manifest.json'))),1)
 
@@ -460,6 +460,102 @@ class PipelineTest(unittest.TestCase):
         self.assertTrue(report['checks'][0]['production_unchanged'])
         self.assertEqual(report['audio_transcriptions'],0)
 
+    def test_project_pipeline_policy_is_valid_json(self):
+        policy_path = Path(__file__).resolve().parent.parent / 'pipeline_policy.json'
+        if policy_path.exists():
+            data = json.loads(policy_path.read_text(encoding='utf-8-sig'))
+            self.assertIsInstance(data, dict)
+            self.assertIn('verified_backup_retention', data)
+
+    def test_cached_sync_does_not_sleep(self):
+        self.runtime.archive.mkdir(parents=True)
+        (self.runtime.archive/'abcdefghijk.fr.vtt.gz').write_bytes(gzip.compress(b'WEBVTT\n\n00:00.000 --> 00:01.000\nOui'))
+        with patch.object(core, 'run_yt', side_effect=AssertionError('network called')), patch.object(core.time, 'sleep') as sleep_mock:
+            core.sync(self.runtime)
+        sleep_mock.assert_not_called()
+
+    def test_429_exponential_backoff_and_retry_after(self):
+        from datetime import datetime, timezone
+        with core.closing_database(core.connect(self.dbpath)) as db:
+            core.init_state(db)
+            with self.assertRaises(RuntimeError):
+                core.rate_limit(db, 'HTTP Error 429', 'abcdefghijk')
+            before = datetime.now(timezone.utc)
+            with self.assertRaises(RuntimeError):
+                core.rate_limit(db, 'HTTP Error 429', 'abcdefghijk')
+            second_due = db.execute("SELECT value FROM pipeline_control WHERE key='youtube_pause_until'").fetchone()[0]
+            seconds = (datetime.strptime(second_due, '%Y-%m-%d %H:%M:%S').replace(tzinfo=timezone.utc) - before).total_seconds()
+            self.assertGreater(seconds, 124 * 60 - 5)
+            with self.assertRaises(RuntimeError):
+                core.rate_limit(db, 'HTTP Error 429', 'abcdefghijk', retry_after_seconds=300 * 60)
+            ra_due = db.execute("SELECT value FROM pipeline_control WHERE key='youtube_pause_until'").fetchone()[0]
+            ra_seconds = (datetime.strptime(ra_due, '%Y-%m-%d %H:%M:%S').replace(tzinfo=timezone.utc) - before).total_seconds()
+            self.assertGreater(ra_seconds, 299 * 60)
+
+    def test_video_unavailable_marked_unavailable_for_30_days(self):
+        with patch.object(core, 'run_yt', side_effect=RuntimeError('Échec yt-dlp : video_unavailable; diagnostic local x')):
+            with patch.object(core.time, 'sleep'):
+                core.sync(self.runtime, captions={})
+        with core.closing_database(core.connect(self.dbpath, True)) as db:
+            self.assertEqual(db.execute("SELECT status FROM videos WHERE youtube_id='abcdefghijk'").fetchone()[0], 'UNAVAILABLE')
+
+    def test_packs_incremental_reuse_unchanged_channel(self):
+        with core.closing_database(core.connect(self.dbpath)) as db:
+            db.execute("UPDATE videos SET transcript='Bonjour tout le monde', status='SUCCESS (fr)'")
+        core.packs(self.runtime)
+        first_manifest = json.loads((self.root/'assets'/'packs'/'manifest.json').read_text(encoding='utf-8'))
+        self.assertIn('channel_fingerprints', first_manifest)
+        core.packs(self.runtime)
+        second_manifest = json.loads((self.root/'assets'/'packs'/'manifest.json').read_text(encoding='utf-8'))
+        self.assertEqual(first_manifest['packs'], second_manifest['packs'])
+
+    def test_migrate_schema_adds_word_count_and_backfills(self):
+        with core.closing_database(core.connect(self.dbpath)) as db:
+            db.execute("UPDATE videos SET transcript='Un deux trois quatre cinq'")
+        res = core.migrate_schema(self.runtime)
+        self.assertTrue(res['word_count_column_added'])
+        self.assertEqual(res['rows_backfilled'], 1)
+        with core.closing_database(core.connect(self.dbpath, True)) as db:
+            self.assertEqual(db.execute("SELECT word_count FROM videos WHERE youtube_id='abcdefghijk'").fetchone()[0], 5)
+
+    def test_adaptive_cooldown_fresh_vs_other_langs(self):
+        from datetime import datetime, timezone
+        today = datetime.now(timezone.utc).strftime('%Y%m%d')
+        with core.closing_database(core.connect(self.dbpath)) as db:
+            core.init_state(db)
+            self.assertEqual(core.adaptive_no_sub_cooldown_hours(db, 1, today, [], []), 24)
+            self.assertEqual(core.adaptive_no_sub_cooldown_hours(db, 1, '20200101', ['es'], []), 24 * 30)
+
+    def test_import_channel_ids_matches_handle_and_prefix(self):
+        with core.closing_database(core.connect(self.dbpath)) as db:
+            db.execute("INSERT INTO channels VALUES(2,'HandleChan','https://www.youtube.com/@HandleDemo/videos','fr')")
+        payload = self.base / 'channel_ids.json'
+        payload.write_text(json.dumps({
+            'channels': [
+                {'handle': '@handledemo', 'youtube_channel_id': 'UCbbbbbbbbbbbbbbbbbbbbbb'},
+                {'prefix': 'Test', 'youtube_channel_id': 'UCaaaaaaaaaaaaaaaaaaaaaa'},
+            ]
+        }), encoding='utf-8')
+        res = core.import_channel_ids(self.runtime, payload)
+        self.assertEqual(res['imported'], 2)
+        with core.closing_database(core.connect(self.dbpath, True)) as db:
+            cid = db.execute("SELECT youtube_channel_id FROM pipeline_channels WHERE channel_id=2").fetchone()[0]
+            self.assertEqual(cid, 'UCbbbbbbbbbbbbbbbbbbbbbb')
+
+    def test_import_videos_inserts_new_and_skips_existing(self):
+        payload = self.base / 'discovered_videos.json'
+        payload.write_text(json.dumps({
+            'videos': [
+                {'youtube_id': 'abcdefghijk', 'title': 'Existing', 'channel_db_id': 1},
+                {'youtube_id': 'zzzzzzzzzzz', 'title': 'Brand New', 'prefix': 'Test', 'upload_date': '20260715'},
+            ]
+        }), encoding='utf-8')
+        res = core.import_videos(self.runtime, payload)
+        self.assertEqual(res['inserted'], 1)
+        self.assertEqual(res['already_present'], 1)
+        with core.closing_database(core.connect(self.dbpath, True)) as db:
+            row = db.execute("SELECT title, status, upload_date FROM videos WHERE youtube_id='zzzzzzzzzzz'").fetchone()
+            self.assertEqual(tuple(row), ('Brand New', 'PENDING', '20260715'))
 
 
 if __name__ == '__main__':

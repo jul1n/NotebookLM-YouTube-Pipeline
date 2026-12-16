@@ -16,6 +16,27 @@ pwsh -NoProfile -File MASTER-COMMANDER-v15.ps1
 
 Les cookies, bases, médias, configuration personnelle et chemins propres à la machine ne doivent pas être envoyés sur GitHub.
 
+## Packs TXT et recherche
+
+Tous les générateurs utilisent **495 000 mots par pack** par défaut, en comptant les titres et les liens. Les estimations par chaîne utilisent le nombre de mots avant regroupement et ajout des en-têtes.
+
+~~~powershell
+python SCRIPTS/pipeline_core.py packs
+python SCRIPTS/pipeline_core.py packs --channel "Nom de la chaîne"
+~~~
+
+Pour les familles, copier `DATABASE/channel_families.example.json` vers `DATABASE/channel_families.json`, adapter les préfixes à la base, puis exécuter `python SCRIPTS/generate_thematic_packs.py`.
+
+La recherche locale requiert le fichier de configuration `DATABASE/local-runtime.json`, une base v15 avec la colonne `word_count`, NumPy, FastEmbed et USearch. Le premier lancement peut télécharger le modèle. Les résumés peuvent transmettre des extraits aux fournisseurs LLM activés.
+
+~~~powershell
+python SCRIPTS/vector_rag.py index --channel "Nom de la chaîne"
+python SCRIPTS/vector_rag.py search "question" --top-k 6
+pwsh -NoProfile -File SCRIPTS/Launch-RagWeb.ps1
+~~~
+
+Les trois modèles dans `SCRIPTS/tampermonkey/` ont une file vide. Copier le modèle souhaité dans le dossier parent `SCRIPTS/` sans écraser une copie existante. Remplir `QUEUE` dans cette copie locale avant installation. Git ignore les copies personnalisées. Les scripts de tri et de copie de liens dans `SCRIPTS/` sont directement utilisables.
+
 ## Tests hors ligne
 
 ```powershell

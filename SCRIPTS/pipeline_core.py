@@ -3,9 +3,11 @@ import argparse
 import gzip
 import hashlib
 import html
+import importlib.util
 import json
 import os
 from pathlib import Path
+import random
 import re
 import shutil
 import sqlite3
@@ -13,12 +15,14 @@ import subprocess
 import tempfile
 import time
 import sys
+import urllib.parse
 import urllib.request
 import urllib.error
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from contextlib import contextmanager
 
+DEFAULT_PACK_WORDS = 495_000
 GIB = 1024 ** 3
 BUDGET_BYTES = 10_000_000_000
 HTTP_429_PAUSE_MINUTES = 62
@@ -208,7 +212,283 @@ def init_state(db):
     CREATE TABLE IF NOT EXISTS pipeline_transcripts (
       youtube_id TEXT PRIMARY KEY, language TEXT, source TEXT, raw_path TEXT,
       sha256 TEXT, cleaner_version TEXT, acquired_at TEXT);
+    CREATE TABLE IF NOT EXISTS pipeline_caption_intel (
+      youtube_id TEXT PRIMARY KEY, channel_id INTEGER, outcome TEXT,
+      available_human_langs TEXT, available_auto_langs TEXT,
+      upload_age_days REAL, recorded_at TEXT);
+    CREATE INDEX IF NOT EXISTS idx_caption_channel_outcome
+        ON pipeline_caption_intel(channel_id, outcome);
     """)
+
+
+def count_words(text):
+    return len(text.split()) if text else 0
+
+
+def has_word_count_column(db):
+    return any(row[1] == "word_count" for row in db.execute("PRAGMA table_info(videos)").fetchall())
+
+
+def update_video_transcript(db, ident, text, status):
+    if has_word_count_column(db):
+        return db.execute(
+            "UPDATE videos SET transcript=?,status=?,word_count=? WHERE youtube_id=? AND COALESCE(transcript,'')=''",
+            (text, status, count_words(text), ident),
+        ).rowcount
+    return db.execute(
+        "UPDATE videos SET transcript=?,status=? WHERE youtube_id=? AND COALESCE(transcript,'')=''",
+        (text, status, ident),
+    ).rowcount
+
+
+def upload_age_days(upload_date):
+    if not upload_date or not re.fullmatch(r"\d{8}", str(upload_date)):
+        return None
+    try:
+        dt = datetime.strptime(str(upload_date), "%Y%m%d").replace(tzinfo=timezone.utc)
+        return max(0.0, (datetime.now(timezone.utc) - dt).total_seconds() / 86400.0)
+    except ValueError:
+        return None
+
+
+def record_caption_intel(db, ident, channel_id, outcome, human_langs=None, auto_langs=None, upload_date=None):
+    age = upload_age_days(upload_date)
+    h_str = ",".join(sorted(human_langs))[:200] if human_langs else ""
+    a_str = ",".join(sorted(auto_langs))[:200] if auto_langs else ""
+    with db:
+        db.execute(
+            "INSERT OR REPLACE INTO pipeline_caption_intel VALUES (?,?,?,?,?,?,?)",
+            (ident, channel_id, outcome, h_str, a_str, round(age, 2) if age is not None else None, now()),
+        )
+
+
+def adaptive_no_sub_cooldown_hours(db, channel_id, upload_date, human_langs, auto_langs):
+    """Learn from channel caption history and upload age to schedule optimal retry delays."""
+    age = upload_age_days(upload_date)
+    stats = db.execute(
+        "SELECT COUNT(*) AS n, SUM(CASE WHEN outcome LIKE 'acquired%' THEN 1 ELSE 0 END) AS ok "
+        "FROM pipeline_caption_intel WHERE channel_id=?",
+        (channel_id,),
+    ).fetchone()
+    total = stats["n"] if stats and stats["n"] else 0
+    rate = (stats["ok"] or 0) / total if total else 0.5
+    # Fresh upload (<48h) on a channel that normally has captions: auto-captions may still be generating.
+    if age is not None and age < 2.0 and rate >= 0.5:
+        return 24
+    # Older video (>7d) with other languages present (no FR/EN) or low-yield channel: defer 30 days.
+    other_langs = bool(human_langs or auto_langs)
+    if (age is None or age >= 7.0) and (other_langs or (total >= 5 and rate < 0.2)):
+        return 24 * 30
+    return 168
+
+
+def migrate_schema(runtime):
+    """Idempotent schema migration: add videos.word_count and backfill in bounded batches."""
+    with closing_database(connect(runtime.db)) as db:
+        init_state(db)
+        added = False
+        if not has_word_count_column(db):
+            with db:
+                db.execute("ALTER TABLE videos ADD COLUMN word_count INTEGER")
+            added = True
+        updated_total = 0
+        cursor = 0
+        while True:
+            rows = db.execute(
+                "SELECT id, transcript FROM videos WHERE id>? AND word_count IS NULL AND trim(COALESCE(transcript,''))!='' ORDER BY id LIMIT 500",
+                (cursor,),
+            ).fetchall()
+            if not rows:
+                break
+            updates = [(count_words(r["transcript"]), r["id"]) for r in rows]
+            cursor = rows[-1]["id"]
+            with db:
+                db.executemany("UPDATE videos SET word_count=? WHERE id=?", updates)
+            updated_total += len(updates)
+        with db:
+            db.execute("PRAGMA user_version = 15")
+    result = dict(word_count_column_added=added, rows_backfilled=updated_total, user_version=15)
+    print(json.dumps(result, ensure_ascii=False))
+    return result
+
+
+def caption_intel_report(runtime):
+    with closing_database(connect(runtime.db, True)) as db:
+        has_intel = db.execute("SELECT 1 FROM sqlite_master WHERE name='pipeline_caption_intel'").fetchone()
+        rows = []
+        if has_intel:
+            rows = [dict(r) for r in db.execute("""
+                SELECT c.id, c.prefix,
+                       COUNT(i.youtube_id) AS observed,
+                       SUM(CASE WHEN i.outcome LIKE 'acquired%' THEN 1 ELSE 0 END) AS acquired,
+                       SUM(CASE WHEN i.outcome = 'no_en_fr' THEN 1 ELSE 0 END) AS no_en_fr,
+                       GROUP_CONCAT(DISTINCT NULLIF(i.available_human_langs,'')) AS sample_human_langs
+                FROM pipeline_caption_intel i
+                JOIN channels c ON c.id = i.channel_id
+                GROUP BY c.id
+                ORDER BY observed DESC
+            """).fetchall()]
+    print(json.dumps(rows, ensure_ascii=False, indent=2))
+    return rows
+
+
+def import_channel_ids(runtime, path):
+    """Import YouTube UC... channel IDs from a JSON file (e.g. Tampermonkey export) into pipeline_channels."""
+    uc_re = re.compile(r"^UC[A-Za-z0-9_-]{22}$")
+    payload = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    items = payload if isinstance(payload, list) else payload.get("channels", [])
+    imported = 0
+    unmatched = []
+    with closing_database(connect(runtime.db)) as db:
+        init_state(db)
+        channels = db.execute("SELECT id, prefix, yt_url FROM channels").fetchall()
+        by_id = {c["id"]: c for c in channels}
+        by_prefix = {(c["prefix"] or "").strip().casefold(): c for c in channels}
+        by_handle = {}
+        for c in channels:
+            m = re.search(r"/@([^/?#]+)", c["yt_url"] or "", re.I)
+            if m:
+                by_handle[m[1].casefold()] = c
+        with db:
+            for item in items:
+                uc = (item.get("youtube_channel_id") or item.get("channel_id") or item.get("uc_id") or "").strip()
+                if not uc_re.fullmatch(uc):
+                    continue
+                target = None
+                if isinstance(item.get("id"), int) and item["id"] in by_id:
+                    target = by_id[item["id"]]
+                if not target and item.get("prefix"):
+                    target = by_prefix.get(str(item["prefix"]).strip().casefold())
+                if not target and item.get("handle"):
+                    target = by_handle.get(str(item["handle"]).lstrip("@").strip().casefold())
+                if not target and item.get("url"):
+                    m = re.search(r"/@([^/?#]+)", str(item["url"]), re.I)
+                    if m:
+                        target = by_handle.get(m[1].casefold())
+                if target:
+                    db.execute(
+                        "INSERT INTO pipeline_channels(channel_id, youtube_channel_id, last_discovered_at) VALUES (?,?,NULL) "
+                        "ON CONFLICT(channel_id) DO UPDATE SET youtube_channel_id=excluded.youtube_channel_id",
+                        (target["id"], uc),
+                    )
+                    imported += 1
+                else:
+                    unmatched.append(item)
+    result = dict(imported=imported, unmatched=len(unmatched))
+    print(json.dumps(result, ensure_ascii=False))
+    return result
+
+
+def import_videos(runtime, path):
+    """Import manually collected YouTube video IDs from JSON (e.g. Tampermonkey export) into videos as PENDING."""
+    payload = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    items = payload if isinstance(payload, list) else payload.get("videos", [])
+    inserted = 0
+    already_present = 0
+    unmatched = 0
+    with closing_database(connect(runtime.db)) as db:
+        init_state(db)
+        channels = db.execute("SELECT id, prefix, yt_url FROM channels").fetchall()
+        pc_rows = db.execute("SELECT channel_id, youtube_channel_id FROM pipeline_channels").fetchall()
+        by_id = {c["id"]: c for c in channels}
+        by_prefix = {(c["prefix"] or "").strip().casefold(): c for c in channels}
+        by_uc = {r["youtube_channel_id"]: by_id[r["channel_id"]] for r in pc_rows if r["channel_id"] in by_id and r["youtube_channel_id"]}
+        by_handle = {}
+        for c in channels:
+            m = re.search(r"/@([^/?#]+)", c["yt_url"] or "", re.I)
+            if m:
+                by_handle[m[1].casefold()] = c
+        with db:
+            for item in items:
+                vid = (item.get("youtube_id") or item.get("video_id") or item.get("id") or "").strip()
+                if not VIDEO_ID.fullmatch(vid):
+                    continue
+                target = None
+                cid_int = item.get("channel_db_id")
+                if isinstance(cid_int, int) and cid_int in by_id:
+                    target = by_id[cid_int]
+                if not target and item.get("channel_uc_id"):
+                    target = by_uc.get(str(item["channel_uc_id"]).strip())
+                if not target and item.get("prefix"):
+                    target = by_prefix.get(str(item["prefix"]).strip().casefold())
+                if not target and item.get("handle"):
+                    target = by_handle.get(str(item["handle"]).lstrip("@").strip().casefold())
+                if not target and item.get("channel_url"):
+                    m = re.search(r"/@([^/?#]+)", str(item["channel_url"]), re.I)
+                    if m:
+                        target = by_handle.get(m[1].casefold())
+                if not target:
+                    unmatched += 1
+                    continue
+                title = str(item.get("title") or "").strip()
+                upload_date = str(item.get("upload_date") or "").strip()
+                if upload_date and not re.fullmatch(r"\d{8}", upload_date):
+                    upload_date = ""
+                rc = db.execute(
+                    "INSERT OR IGNORE INTO videos(channel_id,youtube_id,title,upload_date,status) VALUES (?,?,?,?,'PENDING')",
+                    (target["id"], vid, title, upload_date),
+                ).rowcount
+                if rc:
+                    inserted += 1
+                else:
+                    already_present += 1
+    result = dict(inserted=inserted, already_present=already_present, unmatched_channel=unmatched)
+    print(json.dumps(result, ensure_ascii=False))
+    return result
+
+
+def apply_video_triage(runtime, path):
+    """Apply manual triage decisions (SKIPPED_SHORT, SKIPPED_MUSIC, SKIPPED_NO_SUBS, UNAVAILABLE) from Tampermonkey JSON."""
+    allowed = {"SKIPPED_SHORT", "SKIPPED_MUSIC", "SKIPPED_NO_SUBS", "UNAVAILABLE"}
+    payload = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    items = payload if isinstance(payload, list) else payload.get("decisions", [])
+    updated = 0
+    with closing_database(connect(runtime.db)) as db:
+        init_state(db)
+        with db:
+            for item in items:
+                vid = (item.get("youtube_id") or "").strip()
+                status = (item.get("status") or "").strip().upper()
+                if not VIDEO_ID.fullmatch(vid) or status not in allowed:
+                    continue
+                rc = db.execute(
+                    "UPDATE videos SET status=? WHERE youtube_id=? AND trim(COALESCE(transcript,''))=''",
+                    (status, vid),
+                ).rowcount
+                if rc:
+                    updated += 1
+                    db.execute("DELETE FROM pipeline_attempts WHERE youtube_id=?", (vid,))
+    result = dict(updated=updated)
+    print(json.dumps(result, ensure_ascii=False))
+    return result
+
+
+def exclude_known_shorts(runtime):
+    """Mark obvious Shorts (#short/#shorts in title or duration < min_video_duration_seconds) without network calls."""
+    min_dur = int(runtime.policy.get("min_video_duration_seconds", 60))
+    with closing_database(connect(runtime.db)) as db:
+        init_state(db)
+        rows = db.execute("""
+            SELECT youtube_id, title, duration
+            FROM videos
+            WHERE trim(COALESCE(transcript,''))=''
+              AND COALESCE(status,'') IN ('', 'PENDING', 'ERR_429_BLOCK')
+        """).fetchall()
+        to_skip = []
+        for r in rows:
+            title = (r["title"] or "").lower()
+            dur = r["duration"]
+            is_short_title = bool(re.search(r"#shorts?\b", title))
+            is_short_dur = isinstance(dur, (int, float)) and 0 < dur < min_dur
+            if is_short_title or is_short_dur:
+                to_skip.append(r["youtube_id"])
+        with db:
+            for vid in to_skip:
+                db.execute("UPDATE videos SET status='SKIPPED_SHORT' WHERE youtube_id=? AND trim(COALESCE(transcript,''))=''", (vid,))
+                db.execute("DELETE FROM pipeline_attempts WHERE youtube_id=?", (vid,))
+    result = dict(excluded_shorts=len(to_skip))
+    print(json.dumps(result, ensure_ascii=False))
+    return result
 
 
 def now():
@@ -257,19 +537,33 @@ def record_failure(db, ident, status, hours):
                    (ident, status, due, now()))
 
 
-def rate_limit(db, output, ident=None):
+def rate_limit(db, output, ident=None, retry_after_seconds=None):
     if re.search(r"HTTP(?: Error)?\s*429|Too Many Requests", output, re.I):
-        due = (datetime.now(timezone.utc)+timedelta(minutes=HTTP_429_PAUSE_MINUTES)).strftime("%Y-%m-%d %H:%M:%S")
+        streak_row = db.execute("SELECT value FROM pipeline_control WHERE key='youtube_429_streak'").fetchone()
+        streak = int(streak_row[0]) if streak_row and str(streak_row[0]).isdigit() else 0
+        pause_minutes = min(720, HTTP_429_PAUSE_MINUTES * (2 ** min(streak, 4)))
+        if retry_after_seconds and retry_after_seconds > pause_minutes * 60:
+            pause_minutes = min(720, (retry_after_seconds + 59) // 60)
+        due = (datetime.now(timezone.utc)+timedelta(minutes=pause_minutes)).strftime("%Y-%m-%d %H:%M:%S")
         if ident:
-            record_failure(db, ident, "ERR_429_BLOCK", HTTP_429_PAUSE_MINUTES / 60)
+            record_failure(db, ident, "ERR_429_BLOCK", pause_minutes / 60)
         with db:
             db.execute("INSERT OR REPLACE INTO pipeline_control VALUES ('youtube_pause_until',?)", (due,))
-        raise RuntimeError(f"HTTP 429 : arrêt global, reprise après {due} UTC.")
+            db.execute("INSERT OR REPLACE INTO pipeline_control VALUES ('youtube_429_streak',?)", (str(streak + 1),))
+        raise RuntimeError(f"HTTP 429 : arrêt global ({pause_minutes} min), reprise après {due} UTC.")
 
 
 def yt_args(runtime):
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        local_cookie = Path(local_app) / "NotebookLM-Pipeline" / "cookie.txt"
+        if local_cookie.exists():
+            return ["--cookies", str(local_cookie)]
     cookie = runtime.root / "RESOURCES" / "cookie.txt"
-    return ["--cookies", str(cookie)] if cookie.exists() else ["--cookies-from-browser", "firefox"]
+    if cookie.exists():
+        return ["--cookies", str(cookie)]
+    browser = runtime.policy.get("cookies_browser") or "firefox"
+    return ["--cookies-from-browser", str(browser)]
 
 
 def youtube_failure_diagnostic(runtime, output, returncode, args, ident=None):
@@ -281,6 +575,7 @@ def youtube_failure_diagnostic(runtime, output, returncode, args, ident=None):
         'cookie_access_failed': r'could not (?:copy|find|read).*cookie|failed to decrypt|cookie database.*(?:locked|not found)',
         'javascript_runtime_missing': r'no supported JavaScript runtime|JavaScript runtime.*not found',
         'video_unavailable': r'Video unavailable|Private video|video has been removed',
+        'members_only': r'Join this channel to get access|members-only content|available to this channel.s members',
         'http_403': r'HTTP(?: Error)?\s*403',
         'network_timeout': r'timed out|timeout',
         'outdated_extractor': r'older than 90 days',
@@ -295,21 +590,52 @@ def youtube_failure_diagnostic(runtime, output, returncode, args, ident=None):
     return target, diagnostic['categories']
 
 
+_YT_CMD_CACHE = None
+
+
+def yt_cmd(runtime):
+    """Prefer local Python yt_dlp module (~1s) over PyInstaller yt-dlp.exe on Drive (~72s)."""
+    global _YT_CMD_CACHE
+    if _YT_CMD_CACHE is not None:
+        return list(_YT_CMD_CACHE)
+    if importlib.util.find_spec("yt_dlp") is not None:
+        _YT_CMD_CACHE = (sys.executable, "-m", "yt_dlp")
+        return list(_YT_CMD_CACHE)
+    sys_py = shutil.which("python")
+    if sys_py and Path(sys_py).resolve() != Path(sys.executable).resolve():
+        try:
+            probe = subprocess.run(
+                [sys_py, "-c", "import importlib.util,sys;sys.exit(0 if importlib.util.find_spec('yt_dlp') else 1)"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+            )
+            if probe.returncode == 0:
+                _YT_CMD_CACHE = (sys_py, "-m", "yt_dlp")
+                return list(_YT_CMD_CACHE)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    _YT_CMD_CACHE = (str(runtime.bin / "yt-dlp.exe"),)
+    return list(_YT_CMD_CACHE)
+
+
 def run_yt(runtime, db, args, ident=None):
     pause_guard(db)
-    process = subprocess.Popen([str(runtime.bin/"yt-dlp.exe"), *yt_args(runtime),
+    process = subprocess.Popen([*yt_cmd(runtime), *yt_args(runtime),
                                 "--sleep-requests", "2", "--retries", "2", *args],
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                text=True, encoding="utf-8", errors="replace")
     deadline = time.monotonic() + getattr(runtime,'network_timeout_seconds',1800)
+    last_space_check = time.monotonic()
     try:
         while True:
             try:
                 output, errors = process.communicate(timeout=1)
                 break
             except subprocess.TimeoutExpired:
-                runtime.check_space()
-                if time.monotonic() > deadline:
+                now_mono = time.monotonic()
+                if now_mono - last_space_check >= 30:
+                    runtime.check_space()
+                    last_space_check = now_mono
+                if now_mono > deadline:
                     raise RuntimeError("Délai yt-dlp dépassé")
     except BaseException:
         process.kill()
@@ -317,19 +643,23 @@ def run_yt(runtime, db, args, ident=None):
         raise
     runtime.check_space()
     diagnostic = None
-    if process.returncode or re.search(r"HTTP(?: Error)?\s*429|Too Many Requests", output + errors, re.I):
-        diagnostic = youtube_failure_diagnostic(runtime, output + errors, process.returncode, args, ident)
-    rate_limit(db, output + errors, ident)
+    combined = output + errors
+    if process.returncode or re.search(r"HTTP(?: Error)?\s*429|Too Many Requests", combined, re.I):
+        diagnostic = youtube_failure_diagnostic(runtime, combined, process.returncode, args, ident)
+    rate_limit(db, combined, ident)
     if process.returncode:
         raise RuntimeError("Échec yt-dlp : " + ', '.join(diagnostic[1]) + "; diagnostic local " + str(diagnostic[0]))
+    with db:
+        db.execute("INSERT OR REPLACE INTO pipeline_control VALUES ('youtube_429_streak','0')")
     return output
 
 
 def caption_inventory(runtime):
     """Index legacy filenames once; do not hydrate caption contents during scan."""
     index = {}
+    excluded_dirs = {'.git', 'RESOURCES', '__pycache__', 'assets', 'ALL_PACKS', 'DATABASE', 'SCRIPTS', 'scratch'}
     for folder, dirs, files in os.walk(runtime.root):
-        dirs[:] = [d for d in dirs if d not in {'.git', 'RESOURCES', '__pycache__'}]
+        dirs[:] = [d for d in dirs if d not in excluded_dirs]
         for name in files:
             match = re.search(r'\.([a-z]{2}(?:-[A-Za-z0-9]+)?)\.(vtt|srt)(\.gz)?$', name)
             ident = video_id(name)
@@ -380,7 +710,7 @@ def caption_metadata(runtime, db, ident):
     return info,path
 
 
-def sync(runtime, channel=None, force=False, limit=500, offline=False, youtube_ids=None, captions=None):
+def sync(runtime, channel=None, force=False, limit=500, offline=False, youtube_ids=None, captions=None, pending_only=False):
     if not 1 <= limit <= 500:
         raise ValueError('La synchronisation est limitée à 1–500 vidéos par lancement')
     if youtube_ids is not None:
@@ -392,9 +722,24 @@ def sync(runtime, channel=None, force=False, limit=500, offline=False, youtube_i
     with closing_database(connect(runtime.db)) as db:
         init_state(db)
         pause_guard(db)
-        sql = """SELECT v.youtube_id,c.lang_config FROM videos v JOIN channels c ON c.id=v.channel_id
+        # A targeted worker has no queue to rank. For batches aggregate once per channel.
+        rank = "0.5"
+        join = ""
+        if youtube_ids is None or len(youtube_ids) > 1:
+            rank = "COALESCE(stats.success_rate, 0.5)"
+            join = """LEFT JOIN (
+                SELECT channel_id, AVG(CASE WHEN outcome LIKE 'acquired%' THEN 1.0 ELSE 0.0 END) AS success_rate
+                FROM pipeline_caption_intel GROUP BY channel_id
+            ) stats ON stats.channel_id=v.channel_id"""
+        sql = f"""SELECT v.youtube_id,v.channel_id,v.upload_date,c.lang_config,
+        {rank} AS channel_yield
+        FROM videos v JOIN channels c ON c.id=v.channel_id
+        {join}
         LEFT JOIN pipeline_attempts a ON a.youtube_id=v.youtube_id
-        WHERE COALESCE(v.transcript,'')='' AND COALESCE(v.status,'')!='PREMIUM' """
+        WHERE COALESCE(v.transcript,'')='' AND COALESCE(v.status,'') NOT IN
+        ('PREMIUM','SKIPPED_SHORT','SKIPPED_MUSIC','SKIPPED_NO_SUBS','UNAVAILABLE') """
+        if not (force or offline):
+            sql += " AND COALESCE(v.status,'') != 'ERR_MEMBERS_ONLY'"
         args = []
         if youtube_ids is not None:
             sql += " AND v.youtube_id IN (" + ','.join('?' for _ in youtube_ids) + ")"
@@ -405,11 +750,14 @@ def sync(runtime, channel=None, force=False, limit=500, offline=False, youtube_i
         if not force:
             sql += " AND (a.next_attempt_at IS NULL OR a.next_attempt_at<=?)"
             args.append(now())
-        rows = db.execute(sql + " ORDER BY v.upload_date DESC,v.id LIMIT ?", [*args,limit]).fetchall()
+        if pending_only:
+            sql += " AND v.status='PENDING' AND a.youtube_id IS NULL"
+        rows = db.execute(sql + " ORDER BY channel_yield DESC, v.upload_date DESC, v.id LIMIT ?", [*args,limit]).fetchall()
         runtime.archive.mkdir(parents=True, exist_ok=True)
         runtime.work.mkdir(parents=True, exist_ok=True)
         if captions is None:
             captions = caption_inventory(runtime) if rows else {}
+        consecutive_dl_fails = 0
         for row in rows:
             ident = row["youtube_id"]
             if not VIDEO_ID.fullmatch(ident):
@@ -426,19 +774,33 @@ def sync(runtime, channel=None, force=False, limit=500, offline=False, youtube_i
                 else:
                     runtime.check_space(64*1024**2)
                     info, metadata_cache = caption_metadata(runtime, db, ident)
+                    min_dur = int(runtime.policy.get("min_video_duration_seconds", 0) or 0)
+                    info_dur = info.get("duration")
+                    if runtime.policy.get("skip_shorts") and isinstance(info_dur, (int, float)) and 0 < info_dur < (min_dur or 60):
+                        metadata_cache.unlink(missing_ok=True)
+                        with db:
+                            db.execute("UPDATE videos SET status='SKIPPED_SHORT' WHERE youtube_id=? AND COALESCE(transcript,'')=''", (ident,))
+                            db.execute("DELETE FROM pipeline_attempts WHERE youtube_id=?", (ident,))
+                        record_caption_intel(db, ident, row["channel_id"], "skipped_short", [], [], row["upload_date"])
+                        print(f"{ident}: ignoré (vidéo courte {int(info_dur)}s < {min_dur or 60}s)")
+                        continue
                     human, automatic = info.get("subtitles", {}), info.get("automatic_captions", {})
                     selected = next(((lang, human[lang], "youtube-human") for lang in langs if human.get(lang)), None)
                     if not selected:
                         selected = next(((lang, automatic[lang], "youtube-auto") for lang in langs if automatic.get(lang)), None)
                     if not selected:
                         metadata_cache.unlink(missing_ok=True)
-                        record_failure(db, ident, "ERR_NO_EN_FR", 168)
+                        cooldown_h = adaptive_no_sub_cooldown_hours(db, row["channel_id"], row["upload_date"], list(human.keys()), list(automatic.keys()))
+                        record_caption_intel(db, ident, row["channel_id"], "no_en_fr", list(human.keys()), list(automatic.keys()), row["upload_date"])
+                        record_failure(db, ident, "ERR_NO_EN_FR", cooldown_h)
                         continue
                     lang, formats, source = selected
                     fmt = next((f for f in formats if f.get("ext") == "vtt"), None)
                     if not fmt:
                         metadata_cache.unlink(missing_ok=True)
-                        record_failure(db, ident, "ERR_NO_EN_FR", 168)
+                        cooldown_h = adaptive_no_sub_cooldown_hours(db, row["channel_id"], row["upload_date"], list(human.keys()), list(automatic.keys()))
+                        record_caption_intel(db, ident, row["channel_id"], "no_vtt_format", list(human.keys()), list(automatic.keys()), row["upload_date"])
+                        record_failure(db, ident, "ERR_NO_EN_FR", cooldown_h)
                         continue
                     # Reuse already extracted metadata in yt-dlp, avoiding a second video extraction.
                     info["subtitles"] = {lang: formats}
@@ -456,32 +818,54 @@ def sync(runtime, channel=None, force=False, limit=500, offline=False, youtube_i
                     archive = runtime.archive/f"{ident}.{lang}.vtt.gz"
                     metadata_cache.unlink(missing_ok=True)
                 temporary = archive.with_suffix(".gz.tmp")
-                temporary.write_bytes(gzip.compress(raw.encode("utf-8"), mtime=0))
-                if gzip.decompress(temporary.read_bytes()).decode("utf-8") != raw:
-                    raise RuntimeError("Vérification de l'archive impossible")
-                os.replace(temporary, archive)
+                try:
+                    temporary.write_bytes(gzip.compress(raw.encode("utf-8"), mtime=0))
+                    if gzip.decompress(temporary.read_bytes()).decode("utf-8") != raw:
+                        raise RuntimeError("Vérification de l'archive impossible")
+                    os.replace(temporary, archive)
+                finally:
+                    temporary.unlink(missing_ok=True)
                 text = clean_captions(raw)
                 if not text.strip():
                     record_failure(db, ident, "ERR_TOO_SHORT", 168)
                     continue
                 with db:
-                    updated = db.execute("UPDATE videos SET transcript=?,status=? WHERE youtube_id=? AND COALESCE(transcript,'')=''",
-                                         (text, f"SUCCESS ({lang})", ident)).rowcount
+                    updated = update_video_transcript(db, ident, text, f"SUCCESS ({lang})")
                     if updated:
                         db.execute("INSERT OR REPLACE INTO pipeline_transcripts VALUES (?,?,?,?,?,?,?)",
                                    (ident, lang, source, str(archive), hashlib.sha256(raw.encode()).hexdigest(), CAPTION_VERSION, now()))
                     db.execute("DELETE FROM pipeline_attempts WHERE youtube_id=?", (ident,))
+                if not cached:
+                    record_caption_intel(db, ident, row["channel_id"], f"acquired:{source}", [lang] if source == "youtube-human" else [], [lang] if source == "youtube-auto" else [], row["upload_date"])
+                consecutive_dl_fails = 0
                 print(f"{ident}: transcription enregistrée, source compressée conservée")
             except (OSError, ValueError, subprocess.TimeoutExpired, RuntimeError) as error:
                 # A global rate limit must stop the entire queue.
                 pause_guard(db)
-                record_failure(db, ident, "ERR_DL_FAIL", 24)
+                if "members_only" in str(error):
+                    with db:
+                        db.execute("UPDATE videos SET status='ERR_MEMBERS_ONLY' WHERE youtube_id=? AND COALESCE(transcript,'')=''", (ident,))
+                        db.execute("DELETE FROM pipeline_attempts WHERE youtube_id=?", (ident,))
+                    print(f"{ident}: ignoré (réservé aux membres)")
+                    time.sleep(3)
+                    continue
+                elif "video_unavailable" in str(error):
+                    record_failure(db, ident, "UNAVAILABLE", 24 * 30)
+                else:
+                    record_failure(db, ident, "ERR_DL_FAIL", 24)
+                    consecutive_dl_fails += 1
                 print(f"{ident}: {error}")
+                if consecutive_dl_fails >= 5:
+                    raise RuntimeError("Arrêt préventif : 5 échecs yt-dlp consécutifs (vérifiez les diagnostics réseau).")
             runtime.check_space()
-            time.sleep(5)
+            if not cached:
+                d_min = float(runtime.policy.get("inter_video_delay_min_seconds", 5))
+                d_max = float(runtime.policy.get("inter_video_delay_max_seconds", d_min))
+                delay = random.uniform(d_min, max(d_min, d_max)) if d_max > d_min else d_min
+                time.sleep(delay)
 
 
-def discover(runtime, channel=None, playlist_limit=50):
+def discover(runtime, channel=None, playlist_limit=50, *, playlist_only=False):
     if not 1<=playlist_limit<=50:raise ValueError('Discovery limit must be between 1 and 50')
     with closing_database(connect(runtime.db)) as db:
         init_state(db)
@@ -492,7 +876,9 @@ def discover(runtime, channel=None, playlist_limit=50):
             match = re.search(r"channel/(UC[A-Za-z0-9_-]{22})", chan["yt_url"] or "")
             cid = stored[0] if stored and stored[0] else match[1] if match else None
             entries = None
-            if cid:
+            if cid and not re.fullmatch(r"UC[A-Za-z0-9_-]{22}", cid):
+                cid = None
+            if cid and not playlist_only:
                 try:
                     request = urllib.request.Request(f"https://www.youtube.com/feeds/videos.xml?channel_id={cid}", headers={"User-Agent": "NotebookLM-Pipeline/16"})
                     with urllib.request.urlopen(request, timeout=30) as response:
@@ -502,18 +888,29 @@ def discover(runtime, channel=None, playlist_limit=50):
                                 "upload_date": (e.findtext("{http://www.w3.org/2005/Atom}published") or "")[:10].replace("-", "")}
                                for e in feed.findall("{http://www.w3.org/2005/Atom}entry")]
                 except urllib.error.HTTPError as error:
-                    rate_limit(db, f"HTTP {error.code}")
+                    ra = error.headers.get("Retry-After") if error.headers else None
+                    ra_sec = int(ra) if ra and ra.isdigit() else None
+                    rate_limit(db, f"HTTP {error.code}", retry_after_seconds=ra_sec)
                 except (OSError, ET.ParseError):
                     pass
             if entries is None:
                 # Bounded catch-up, not a complete historical inventory.
-                output = run_yt(runtime, db, ["--flat-playlist", "--playlist-end", str(playlist_limit), "--dump-single-json", chan["yt_url"]])
+                url = (chan["yt_url"] or "").strip()
+                parts = urllib.parse.urlsplit(url)
+                if parts.scheme not in {"https", "http"} or parts.netloc.lower() not in {
+                    "www.youtube.com", "youtube.com", "m.youtube.com", "music.youtube.com"
+                } or any(c.isspace() for c in url):
+                    raise ValueError(f"URL YouTube invalide pour la chaîne {chan['prefix']}")
+                output = run_yt(runtime, db, ["--flat-playlist", "--playlist-end", str(playlist_limit),
+                                              "--dump-single-json", "--", url])
                 info = json.loads(output)
                 cid = info.get("channel_id") or cid
                 entries = info.get("entries", [])
             inserted = 0
             with db:
-                for entry in entries:
+                for entry in entries[:playlist_limit]:
+                    if not isinstance(entry, dict):
+                        continue
                     ident = entry.get("id") or ""
                     if not VIDEO_ID.fullmatch(ident):
                         continue
@@ -688,57 +1085,69 @@ def snapshot_database(runtime, marker):
 def backup(runtime):
     folder = runtime.database_dir/"snapshots"
     folder.mkdir(parents=True, exist_ok=True)
-    path = folder/("PIPELINE_"+datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%f")+".db")
-    temporary = path.with_suffix(".db.tmp")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%f")
+    compress = bool(runtime.policy.get('compress_verified_backups', False))
+    path = folder/("PIPELINE_"+stamp+(".db.gz" if compress else ".db"))
+    temporary = path.with_suffix(path.suffix + ".tmp")
     runtime.work.mkdir(parents=True,exist_ok=True)
     runtime.check_space(runtime.db.stat().st_size+64*1024**2)
     try:
-        # Build and check locally, then stream to Drive in large blocks. This
-        # avoids thousands of small remote SQLite writes.
+        # Build, verify, and (if enabled) compress locally, then stream once to Drive.
         with tempfile.TemporaryDirectory(dir=runtime.work,prefix='snapshot-') as work:
             staged=Path(work)/'snapshot.db'
             with closing_database(connect(runtime.db, readonly=True)) as src, closing_database(sqlite3.connect(staged)) as dst:
                 src.backup(dst,pages=8192)
                 if dst.execute("PRAGMA quick_check").fetchone()[0] != "ok":
                     raise RuntimeError("Échec de vérification de la sauvegarde")
-            digest=hashlib.sha256()
-            with staged.open('rb') as incoming,temporary.open('xb') as outgoing:
-                for block in iter(lambda:incoming.read(4*1024**2),b''):
-                    outgoing.write(block);digest.update(block)
-                outgoing.flush();os.fsync(outgoing.fileno())
-            copied=hashlib.sha256()
-            with temporary.open('rb') as incoming:
-                for block in iter(lambda:incoming.read(4*1024**2),b''):copied.update(block)
-            if copied.digest()!=digest.digest():raise RuntimeError('La copie Drive diffère de la sauvegarde vérifiée')
+            uncompressed_size = staged.stat().st_size
+            digest = hashlib.sha256()
+            if compress:
+                staged_gz = Path(work)/'snapshot.db.gz'
+                with staged.open('rb') as incoming, gzip.open(staged_gz, 'wb') as outgoing:
+                    for block in iter(lambda: incoming.read(8*1024**2), b''):
+                        outgoing.write(block)
+                        digest.update(block)
+                restored_digest = hashlib.sha256()
+                with gzip.open(staged_gz, 'rb') as incoming:
+                    for block in iter(lambda: incoming.read(8*1024**2), b''):
+                        restored_digest.update(block)
+                if restored_digest.digest() != digest.digest():
+                    raise ValueError('Sauvegarde compressée différente')
+                wire_digest = hashlib.sha256()
+                with staged_gz.open('rb') as incoming, temporary.open('xb') as outgoing:
+                    for block in iter(lambda: incoming.read(4*1024**2), b''):
+                        outgoing.write(block); wire_digest.update(block)
+                    outgoing.flush(); os.fsync(outgoing.fileno())
+                copied = hashlib.sha256()
+                with temporary.open('rb') as incoming:
+                    for block in iter(lambda: incoming.read(4*1024**2), b''):
+                        copied.update(block)
+                if copied.digest() != wire_digest.digest():
+                    raise RuntimeError('La copie Drive diffère de la sauvegarde compressée vérifiée')
+            else:
+                with staged.open('rb') as incoming, temporary.open('xb') as outgoing:
+                    for block in iter(lambda: incoming.read(4*1024**2), b''):
+                        outgoing.write(block); digest.update(block)
+                    outgoing.flush(); os.fsync(outgoing.fileno())
+                copied = hashlib.sha256()
+                with temporary.open('rb') as incoming:
+                    for block in iter(lambda: incoming.read(4*1024**2), b''):
+                        copied.update(block)
+                if copied.digest() != digest.digest():
+                    raise RuntimeError('La copie Drive diffère de la sauvegarde vérifiée')
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
-    atomic_json(path.with_suffix('.verified.json'), dict(owner='notebooklm-pipeline', verified=True,
-                filename=path.name, size=path.stat().st_size, sha256=digest.hexdigest(), verified_at=now()))
-    if runtime.policy.get('compress_verified_backups', False):
-        marker = path.with_suffix('.verified.json')
-        compressed = path.with_suffix('.db.gz')
-        partial = compressed.with_suffix('.gz.tmp')
-        try:
-            with path.open('rb') as incoming, gzip.open(partial, 'wb') as outgoing:
-                shutil.copyfileobj(incoming, outgoing, 8*1024**2)
-            restored_digest = hashlib.sha256()
-            with gzip.open(partial, 'rb') as incoming:
-                for block in iter(lambda: incoming.read(8*1024**2), b''):
-                    restored_digest.update(block)
-            if restored_digest.hexdigest() != digest.hexdigest():
-                raise ValueError('Sauvegarde compressée différente')
-            os.replace(partial, compressed)
-            proof = json.loads(marker.read_text(encoding='utf8'))
-            proof.update(filename=compressed.name, compressed_size=compressed.stat().st_size, compression='gzip')
-            atomic_json(marker, proof)
-            path.unlink()
-            path = compressed
-        finally:
-            partial.unlink(missing_ok=True)
+    proof_data = dict(owner='notebooklm-pipeline', verified=True,
+                      filename=path.name, size=uncompressed_size, sha256=digest.hexdigest(), verified_at=now())
+    if compress:
+        proof_data.update(compressed_size=path.stat().st_size, compression='gzip')
+    marker_path = folder/("PIPELINE_"+stamp+".verified.json")
+    atomic_json(marker_path, proof_data)
     retention = int(runtime.policy.get('verified_backup_retention', 3))
     if retention < 1:
         raise ValueError('Au moins une sauvegarde vérifiée doit être conservée')
+    daily_retention = int(runtime.policy.get('daily_backup_retention', 0))
     verified = []
     for marker in folder.glob('PIPELINE_*.verified.json'):
         try:
@@ -751,11 +1160,22 @@ def backup(runtime):
                 verified.append((candidate,marker))
         except (OSError,ValueError):
             continue
-    for old, marker in sorted(verified,reverse=True)[retention:]:
-        old.unlink()
-        marker.unlink()
+    ordered = sorted(verified, reverse=True)
+    keep = set(ordered[:retention])
+    if daily_retention > 0:
+        seen_days = set()
+        for item in ordered:
+            m = re.match(r'^PIPELINE_(\d{8})T', item[0].name)
+            day = m[1] if m else None
+            if day and day not in seen_days and len(seen_days) < daily_retention:
+                seen_days.add(day)
+                keep.add(item)
+    for old, marker in ordered:
+        if (old, marker) not in keep:
+            old.unlink()
+            marker.unlink()
     retained_hashes = {json.loads(marker.read_text(encoding='utf8'))['sha256']
-                       for _, marker in sorted(verified, reverse=True)[:retention]}
+                       for _, marker in keep}
     for cached in runtime.work.glob('deletion-verified-*.db'):
         match = re.fullmatch(r'deletion-verified-([a-f0-9]{64})\.db', cached.name)
         if not match or match[1] in retained_hashes or cached.is_symlink():
@@ -786,61 +1206,180 @@ def quality_exclusions(runtime, db):
     return result
 
 
-def packs(runtime, word_limit=200000, channel=None):
+class PackBuffer:
+    """One bounded TXT with its source IDs and exact word count."""
+    def __init__(self):
+        self.parts = []
+        self.ids = []
+        self.words = 0
+
+    def write(self, folder, name, manifest):
+        data = ("\n\n".join(self.parts) + "\n").encode("utf-8")
+        (folder / name).write_bytes(data)
+        entry = dict(file=name, videos=self.ids, words=self.words,
+                     sha256=hashlib.sha256(data).hexdigest())
+        manifest.append(entry)
+        return entry
+
+
+def _pack_rows(db, cid):
+    return db.execute("""
+        SELECT youtube_id, title, upload_date, transcript FROM videos
+        WHERE channel_id=? AND transcript IS NOT NULL AND transcript != ''
+        ORDER BY upload_date, id
+    """, (cid,))
+
+
+def _fingerprinted_rows(rows, digest, excluded):
+    # Include every field rendered in TXT, even edits that preserve text length.
+    for row in rows:
+        reason = excluded.get(row["youtube_id"], {}).get("quality_reason")
+        digest.update(json.dumps([*tuple(row)[:3], reason], ensure_ascii=False).encode())
+        digest.update(hashlib.sha256(row["transcript"].encode()).digest())
+        yield row
+
+
+def _reuse_packs(entry, stem, output, generation, manifest):
+    files = entry.get("packs")
+    if not isinstance(files, list) or not files:
+        return False
+    for number, item in enumerate(files, 1):
+        name = f"{stem}{number}.txt"
+        source = output / name
+        if not isinstance(item, dict) or item.get("file") != name or source.is_symlink() or not source.is_file():
+            return False
+        if hashlib.sha256(source.read_bytes()).hexdigest() != item.get("sha256"):
+            return False
+    for item in files:
+        shutil.copy2(output / item["file"], generation / item["file"])
+    manifest.extend(files)
+    return True
+
+
+def _write_channel(rows, chan, excluded, limit, generation, stem, manifest):
     from caption_quality import MARKERS
+    current = PackBuffer()
+    written = []
+    metadata = []
+    for row in rows:
+        ident = row["youtube_id"]
+        if ident in excluded:
+            continue
+        if MARKERS["downloader_metadata"].search(row["transcript"]):
+            metadata.append(ident)
+            excluded[ident] = dict(channel_id=chan["id"], quality_reason="Downloader metadata instead of spoken transcript")
+            continue
+        words = row["transcript"].split()
+        if not words:
+            continue
+        header = f"--- VIDEO: {row['title']} ({row['upload_date']}) https://www.youtube.com/watch?v={ident} ---"
+        overhead = len(header.split())
+        if overhead >= limit:
+            raise ValueError("Titre plus long que la limite du pack")
+        offset = 0
+        while offset < len(words):
+            if current.words + overhead >= limit:
+                written.append(current.write(generation, f"{stem}{len(written)+1}.txt", manifest))
+                current = PackBuffer()
+            end = min(len(words), offset + limit - current.words - overhead)
+            current.parts.append(header + "\n" + " ".join(words[offset:end]))
+            current.ids.append(ident)
+            current.words += overhead + end - offset
+            offset = end
+    return current, written, metadata
+
+
+def estimate_pack_count(words):
+    """Estimate from the transcript word count before headers or channel merging."""
+    return ((words or 0) + DEFAULT_PACK_WORDS - 1) // DEFAULT_PACK_WORDS
+
+
+def packs(runtime, word_limit=DEFAULT_PACK_WORDS, channel=None, merge_short=True, *, family=None, prefixes=None):
     if word_limit < 1:
         raise ValueError("La limite de mots doit être positive")
-    base = runtime.root/"assets"
-    if channel:
-        base = base/'pilot-packs'/hashlib.sha256(channel.encode()).hexdigest()[:12]
-    base.mkdir(parents=True,exist_ok=True)
-    output = base/"packs"
-    generation = base/("packs-build-"+str(time.time_ns()))
-    generation.mkdir()
-    manifest = []
+    base = runtime.root / "assets"
+    if family is not None:
+        if channel or not re.fullmatch(r"packs_[a-zA-Z0-9_-]+", family):
+            raise ValueError("Nom de famille invalide")
+        if not isinstance(prefixes, list) or not prefixes or not all(isinstance(p, str) and p.strip() for p in prefixes):
+            raise ValueError("Liste de chaînes invalide")
+    elif channel:
+        base = base / "pilot-packs" / hashlib.sha256(channel.encode()).hexdigest()[:12]
+    name = family or "packs"
+    output = base / name
+    if output.is_symlink() or (hasattr(output, "is_junction") and output.is_junction()):
+        raise ValueError("Dossier de packs redirigé")
+    generation = base / f"{name}-build-{time.time_ns()}"
+    generation.mkdir(parents=True)
+    manifest, fingerprints = [], {}
+    old = {}
     try:
+        try:
+            old = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
+            if not isinstance(old, dict) or not isinstance(old.get("channel_fingerprints"), dict):
+                old = {}
+        except (OSError, ValueError):
+            pass
         with closing_database(connect(runtime.db, readonly=True)) as db:
-            excluded=quality_exclusions(runtime,db)
-            channels = db.execute("SELECT id,prefix FROM channels"+(' WHERE prefix=?' if channel else '')+' ORDER BY id', (channel,) if channel else ()).fetchall()
-            if channel and not channels:
-                raise ValueError('Chaîne inconnue')
+            db.execute("BEGIN")
+            excluded = quality_exclusions(runtime, db)
+            chosen = prefixes if family else ([channel] if channel else [])
+            sql = "SELECT id,prefix FROM channels"
+            if chosen:
+                sql += " WHERE prefix IN (" + ",".join("?" for _ in chosen) + ")"
+            channels = db.execute(sql + " ORDER BY id", chosen).fetchall()
+            if chosen and not channels:
+                raise ValueError("Chaîne inconnue")
+            short = PackBuffer()
+            short_number = 1
+            merge = merge_short and channel is None
             for chan in channels:
-                # Numeric channel ID prevents filename collisions and path traversal.
                 label = re.sub(r"[^\w.-]+", "_", chan["prefix"]).strip(". ")[:80] or "channel"
-                count, number, buffer, ids = 0, 1, [], []
-                def flush():
-                    name = f"{chan['id']}_{label}_PACK_{number}.txt"
-                    (generation/name).write_text("\n\n".join(buffer)+"\n", encoding="utf-8")
-                    manifest.append(dict(file=name, videos=list(ids), words=count))
-                rows = db.execute("SELECT youtube_id,title,upload_date,transcript FROM videos WHERE channel_id=? AND trim(COALESCE(transcript,''))!='' ORDER BY upload_date,id", (chan["id"],))
-                for row in rows:
-                    if row['youtube_id'] in excluded:continue
-                    if MARKERS['downloader_metadata'].search(row['transcript']):
-                        excluded[row['youtube_id']] = dict(quality_reason='Downloader metadata instead of spoken transcript')
+                key = str(chan["id"])
+                stem = f"{key}_{label}_PACK_"
+                prev = old.get("channel_fingerprints", {}).get(key)
+                digest = hashlib.sha256(json.dumps([2, chan["prefix"], word_limit, merge]).encode())
+                rows = _fingerprinted_rows(_pack_rows(db, chan["id"]), digest, excluded)
+                if isinstance(prev, dict) and prev.get("packs"):
+                    for _ in rows:
+                        pass
+                    if digest.hexdigest() == prev.get("fingerprint") and _reuse_packs(prev, stem, output, generation, manifest):
+                        fingerprints[key] = prev
+                        for ident in prev.get("metadata_exclusions", []):
+                            excluded[ident] = dict(channel_id=chan["id"], quality_reason="Downloader metadata instead of spoken transcript")
                         continue
-                    header = f"--- VIDEO: {row['title']} ({row['upload_date']}) https://www.youtube.com/watch?v={row['youtube_id']} ---"
-                    # Split long videos, count headers as well, keep exact source IDs.
-                    words = row["transcript"].split()
-                    header_words = len(header.split())
-                    if header_words >= word_limit:
-                        raise ValueError("Titre plus long que la limite du pack")
-                    while words:
-                        capacity = word_limit-count-header_words
-                        if capacity <= 0:
-                            flush(); number += 1; buffer, ids, count = [], [], 0
-                            capacity = word_limit-header_words
-                        take = min(capacity, len(words))
-                        buffer.append(header+"\n"+" ".join(words[:take]))
-                        ids.append(row["youtube_id"])
-                        count += header_words+take
-                        words = words[take:]
-                if buffer:
-                    flush()
-        atomic_json(generation/"manifest.json", dict(generated_by="pipeline_core", generated_at=now(), packs=manifest,
-                    quality_exclusions=[dict(youtube_id=k,reason=v['quality_reason']) for k,v in excluded.items()]))
-        # Old packs remain available if any generation or DB query failed above.
-        previous = base/("packs-previous-"+str(time.time_ns()))
+                    rows = _pack_rows(db, chan["id"])
+                tail, written, metadata = _write_channel(rows, chan, excluded, word_limit, generation, stem, manifest)
+                if not tail.ids:
+                    continue
+                header = f"=== CHANNEL: {chan['prefix']} ==="
+                size = len(header.split()) + tail.words
+                if merge and not written and size <= word_limit:
+                    if short.words + size > word_limit:
+                        short.write(generation, f"00_SHORT_CHANNELS_PACK_{short_number}.txt", manifest)
+                        short_number += 1
+                        short = PackBuffer()
+                    short.parts.append(header)
+                    short.parts.extend(tail.parts)
+                    short.ids.extend(tail.ids)
+                    short.words += size
+                    fingerprints[key] = dict(is_short=True, packs=[])
+                else:
+                    written.append(tail.write(generation, f"{stem}{len(written)+1}.txt", manifest))
+                    fingerprints[key] = dict(fingerprint=digest.hexdigest(), is_short=False, packs=written,
+                                             metadata_exclusions=metadata)
+            if short.ids:
+                short.write(generation, f"00_SHORT_CHANNELS_PACK_{short_number}.txt", manifest)
+        report = dict(generated_by="pipeline_core", generated_at=now(), word_limit=word_limit,
+                      packs=manifest, channel_fingerprints=fingerprints,
+                      quality_exclusions=[dict(youtube_id=k, reason=v["quality_reason"]) for k,v in excluded.items()])
+        if family:
+            report.update(family=family, channels=len(channels))
+        atomic_json(generation / "manifest.json", report)
+        previous = base / f"{name}-previous-{time.time_ns()}"
         if output.exists():
+            if not manifest and any(output.glob("*.txt")):
+                raise ValueError("Export vide, packs existants conservés")
             output.rename(previous)
         try:
             generation.rename(output)
@@ -848,7 +1387,18 @@ def packs(runtime, word_limit=200000, channel=None):
             if previous.exists():
                 previous.rename(output)
             raise
-        print(f"{len(manifest)} packs générés ; version précédente conservée sur Drive.")
+        if previous.exists():
+            # Never recursively discard unrelated files put in the export folder.
+            managed = {"manifest.json"}
+            if isinstance(old.get("packs"), list):
+                for item in old["packs"]:
+                    if isinstance(item, dict) and re.fullmatch(r"[0-9]+_[\w.-]+_PACK_[0-9]+\.txt", str(item.get("file"))):
+                        managed.add(item["file"])
+            if old and all(p.is_file() and p.name in managed for p in previous.iterdir()):
+                shutil.rmtree(previous, ignore_errors=True)
+            else:
+                print(f"Ancien dossier conservé : {previous}")
+        print(f"{name} : {len(manifest)} packs générés.")
     finally:
         if generation.exists():
             shutil.rmtree(generation)
@@ -917,7 +1467,7 @@ def transcribe(runtime, model_name="base", limit=1):
                 artifact = recovery/f"[{ident}].whisper.json"
                 atomic_json(artifact, dict(result, model=model_name, acquired_at=now()))
                 with db:
-                    updated = db.execute("UPDATE videos SET transcript=?,status='SUCCESS (WHISPER)' WHERE youtube_id=? AND COALESCE(transcript,'')=''", (text, ident)).rowcount
+                    updated = update_video_transcript(db, ident, text, 'SUCCESS (WHISPER)')
                     if updated:
                         db.execute("INSERT OR REPLACE INTO pipeline_transcripts VALUES (?,?,?,?,?,?,?)", (ident, result.get("language"), "whisper-"+model_name, str(artifact), hashlib.sha256(text.encode()).hexdigest(), "whisper-v1", now()))
                         db.execute("DELETE FROM pipeline_attempts WHERE youtube_id=?", (ident,))
@@ -949,7 +1499,7 @@ def import_transcripts(runtime):
                 print(f"{ident}: texte vide, fichier conservé")
                 continue
             with db:
-                changed = db.execute("UPDATE videos SET transcript=?,status='SUCCESS (RECOVERY)' WHERE youtube_id=? AND COALESCE(transcript,'')=''", (text, ident)).rowcount
+                changed = update_video_transcript(db, ident, text, 'SUCCESS (RECOVERY)')
                 if changed:
                     db.execute("DELETE FROM pipeline_attempts WHERE youtube_id=?", (ident,))
             if changed:
@@ -1105,13 +1655,15 @@ def main():
     if hasattr(sys.stdout,'reconfigure'):
         sys.stdout.reconfigure(encoding='utf-8',errors='replace')
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["discover", "sync", "audit", "migrate", "backup", "packs", "transcribe", "import-transcripts", "purge", "missing-captions", "validate-channel"])
+    parser.add_argument("command", choices=["discover", "sync", "audit", "migrate", "backup", "packs", "transcribe", "import-transcripts", "purge", "missing-captions", "validate-channel", "migrate-schema", "caption-intel", "import-channel-ids", "import-videos", "apply-video-triage", "exclude-shorts"])
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
     parser.add_argument("--channel")
     parser.add_argument("--force-retry", action="store_true")
+    parser.add_argument("--playlist-only", action="store_true", help="Découvrir les 50 dernières vidéos via yt-dlp sans RSS")
+    parser.add_argument("--pending-only", action="store_true")
     parser.add_argument('--offline',action='store_true')
     parser.add_argument("--local-root", type=Path)
-    parser.add_argument("--word-limit", type=int, default=200000)
+    parser.add_argument("--word-limit", type=int, default=DEFAULT_PACK_WORDS)
     parser.add_argument("--model", choices=["tiny", "base", "small"], default="base")
     parser.add_argument("--limit", type=int)
     parser.add_argument("--file", type=Path)
@@ -1119,10 +1671,10 @@ def main():
     runtime = Runtime(args.root)
     if args.command == "sync":
         with acquisition_lock(runtime):
-            sync(runtime, args.channel, args.force_retry,args.limit or 500,args.offline)
+            sync(runtime, args.channel, args.force_retry,args.limit or 500,args.offline, pending_only=args.pending_only)
     elif args.command == "discover":
         with acquisition_lock(runtime):
-            discover(runtime, args.channel)
+            discover(runtime, args.channel, playlist_only=args.playlist_only)
     elif args.command == "audit":
         audit(runtime)
     elif args.command == "migrate":
@@ -1140,6 +1692,24 @@ def main():
         list_caption_followup(runtime,args.channel)
     elif args.command=='validate-channel':
         validate_channel(runtime,args.channel,args.limit or 2)
+    elif args.command=='migrate-schema':
+        migrate_schema(runtime)
+    elif args.command=='caption-intel':
+        caption_intel_report(runtime)
+    elif args.command=='import-channel-ids':
+        if not args.file:
+            parser.error("--file obligatoire pour import-channel-ids")
+        import_channel_ids(runtime, args.file)
+    elif args.command=='import-videos':
+        if not args.file:
+            parser.error("--file obligatoire pour import-videos")
+        import_videos(runtime, args.file)
+    elif args.command=='apply-video-triage':
+        if not args.file:
+            parser.error("--file obligatoire pour apply-video-triage")
+        apply_video_triage(runtime, args.file)
+    elif args.command=='exclude-shorts':
+        exclude_known_shorts(runtime)
     elif args.command == "purge":
         if not args.file:
             parser.error("--file obligatoire pour la purge")

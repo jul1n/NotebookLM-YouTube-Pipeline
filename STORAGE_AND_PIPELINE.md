@@ -69,7 +69,7 @@ Le dashboard lit le rapport existant au lieu de relancer un scan récursif à ch
 
 ## Packs
 
-`Batch-Generate-Packs.ps1` et `Export-Packs.ps1` utilisent le même générateur, avec 200 000 mots par défaut (paramètre `-WordLimit`). Les titres et liens source sont comptés ; une vidéo trop longue est répartie sur plusieurs packs. Un manifeste associe chaque pack à ses vidéos. La génération précédente reste sur Drive et n'est remplacée qu'après une construction réussie. La rétention des anciennes générations reste manuelle.
+`Batch-Generate-Packs.ps1` et `Export-Packs.ps1` utilisent le même générateur, avec 495 000 mots par défaut (paramètre `-WordLimit`). Cette limite vaut aussi pour les familles et les traitements de nuit. Les titres et liens sont comptés. Une vidéo trop longue est répartie sur plusieurs packs. Un manifeste associe chaque pack à ses vidéos. La génération précédente reste sur Drive et n'est remplacée qu'après une construction réussie. Les générations identifiées comme entièrement gérées peuvent être supprimées après publication. Les dossiers non reconnus restent disponibles.
 
 ## Vérification hors ligne
 
@@ -83,7 +83,6 @@ Les tests utilisent uniquement des bases temporaires et des médias synthétique
 
 - Confirmer les rares vidéos réellement sans sous-titres ; tester Whisper plus tard uniquement sur celles-ci.
 - Examiner les lots de médias et les anciennes générations avant toute suppression ; conserver trois sauvegardes vérifiées.
-- Reprendre les anciens scripts de maintenance v14 et les variantes spécifiques ; ils ne constituent pas le nouveau parcours pris en charge.
 - Contrôler le cache Google Drive séparément si son occupation devient importante.
 
 ## Choix confirmés

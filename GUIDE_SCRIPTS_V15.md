@@ -10,12 +10,12 @@ Le fonctionnement actuel et les règles de stockage sont décrits dans [STORAGE_
 - `SCRIPTS/Audit-Storage-v15.ps1` : inventaire sans suppression. Le rapport ne mesure pas le cache physique de Google Drive.
 - `SCRIPTS/Backup-Database.ps1` : sauvegarde SQLite vérifiée ; conservation des trois dernières sauvegardes gérées.
 - `SCRIPTS/Enable-Local-Runtime.ps1` : migration vérifiée de la seule base active, après arrêt des traitements.
-- `SCRIPTS/Batch-Generate-Packs.ps1` et `SCRIPTS/Export-Packs.ps1` : générateur commun, limite de 200 000 mots par défaut.
+- `SCRIPTS/Batch-Generate-Packs.ps1` et `SCRIPTS/Export-Packs.ps1` : générateur commun, limite de 495 000 mots par défaut.
 - `python SCRIPTS/pipeline_core.py missing-captions` : suivi des vidéos sans transcription, avec distinction des causes.
 - `python SCRIPTS/pipeline_core.py validate-channel --channel ScienceEtonnante --limit 2` : validation hors ligne dans une base pilote isolée.
 - `python SCRIPTS/pipeline_core.py packs --channel ScienceEtonnante` : export ciblé, sans remplacement des packs globaux.
 
-Les commandes audio sont différées et bloquées par la politique active. Les suppressions de médias restent suspendues jusqu'à présentation et approbation d'un lot précis. Les anciens outils v14 et les variantes spécifiques sont conservés pour référence ; ils ne constituent pas le parcours validé.
+Les commandes audio sont différées et bloquées par la politique active. Les suppressions de médias restent suspendues jusqu'à présentation et approbation d'un lot précis. Les anciens outils v14 ont été retirés. Les scripts v15 utilisent la base centralisée.
 
 - `python SCRIPTS/caption_quality.py --samples 6` : contrôle qualité et copies avant/après, sans accès réseau ni remplacement de la base.
 

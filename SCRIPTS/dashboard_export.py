@@ -9,6 +9,49 @@ import re
 import pipeline_core as core
 
 
+DASHBOARD_QUERIES = {
+    "statsSql": """
+        SELECT
+            COUNT(*) as totalVids,
+            SUM(duration) / 3600.0 as totalHours,
+            SUM(LENGTH(transcript) - LENGTH(REPLACE(transcript, ' ', '')) + 1) as totalWords
+        FROM videos
+        WHERE transcript IS NOT NULL AND transcript != '';
+    """,
+    "searchSql": """
+        SELECT v.youtube_id, v.title, v.upload_date, v.duration, c.prefix as channel, SUBSTR(v.transcript, 0, 1000) as transcript
+                      FROM videos v JOIN channels c ON v.channel_id = c.id
+                      WHERE v.transcript IS NOT NULL AND v.transcript != ''
+                      ORDER BY v.upload_date DESC LIMIT 2000;
+    """,
+    "healthSql": """
+        SELECT
+            c.prefix as Chaine,
+            'OK' as Status,
+            ROUND(CAST(SUM(CASE WHEN v.transcript IS NOT NULL AND v.transcript != '' THEN 1 ELSE 0 END) AS FLOAT) / COUNT(*) * 100, 1) || '%' as Success_Rate,
+            SUM(CASE WHEN v.transcript IS NOT NULL AND v.transcript != '' THEN 1 ELSE 0 END) as Total_Local,
+            COUNT(*) as Total_YouTube,
+            SUM(CASE WHEN (v.transcript IS NULL OR v.transcript = '') AND (v.status IS NULL OR v.status IN ('MISSING', 'PENDING')) THEN 1 ELSE 0 END) as Missing_Count,
+            SUM(CASE WHEN v.status = 'PREMIUM' THEN 1 ELSE 0 END) as Premium_Count,
+            SUM(CASE WHEN v.status LIKE 'ERR_NO_EN_FR%' OR v.status LIKE 'ERR_TOO_SHORT%' OR v.status = 'NO_SUBS' THEN 1 ELSE 0 END) as NoSubs_Count,
+            SUM(CASE WHEN v.status LIKE 'ERR_429_BLOCK%' OR v.status = 'RETRY_429' THEN 1 ELSE 0 END) as Retry_429_Count,
+            SUM(CASE WHEN v.transcript IS NOT NULL AND v.transcript != '' THEN (LENGTH(v.transcript) - LENGTH(REPLACE(v.transcript, ' ', '')) + 1) ELSE 0 END) as Word_Count,
+            (SELECT json_group_array(json_object('id', youtube_id, 't', title)) FROM (SELECT youtube_id, title FROM videos WHERE channel_id = c.id AND (transcript IS NULL OR transcript = '') AND (status IS NULL OR status IN ('MISSING', 'PENDING')) LIMIT 100)) as Missing_List,
+            (SELECT json_group_array(json_object('id', youtube_id, 't', title)) FROM (SELECT youtube_id, title FROM videos WHERE channel_id = c.id AND status = 'PREMIUM' LIMIT 100)) as Premium_List,
+            (SELECT json_group_array(json_object('id', youtube_id, 't', title)) FROM (SELECT youtube_id, title FROM videos WHERE channel_id = c.id AND (status LIKE 'ERR_NO_EN_FR%' OR status LIKE 'ERR_TOO_SHORT%' OR status = 'NO_SUBS') LIMIT 100)) as NoSubs_List
+        FROM channels c
+        LEFT JOIN videos v ON c.id = v.channel_id
+        GROUP BY c.id;
+    """,
+    "recoverySql": """
+        SELECT youtube_id, title, status, (SELECT prefix FROM channels WHERE id = v.channel_id) as channel
+                        FROM videos v
+                        WHERE status IN ('PENDING', 'MISSING', 'RETRY_429', 'ERR_429_BLOCK', 'ERR_DL_FAIL')
+                        ORDER BY upload_date DESC LIMIT 200;
+    """,
+}
+
+
 def query_template(text,name):
     match=re.search(r'\$'+re.escape(name)+r'\s*=\s*@"\s*\n(.*?)\n"@',text,re.S)
     if not match:match=re.search(r'\$'+re.escape(name)+r'\s*=\s*"(.*?)"',text,re.S)
@@ -19,11 +62,12 @@ def query_template(text,name):
 
 
 def export_dashboard(runtime,template=None):
-    # The existing file is read as a data contract, never evaluated as a script.
-    template=Path(template) if template else runtime.root/'SCRIPTS'/'Sync-Dashboard-v15.ps1'
-    source=template.read_text(encoding='utf-8-sig')
+    queries = DASHBOARD_QUERIES
+    if template:
+        source = Path(template).read_text(encoding="utf-8-sig")
+        queries = {key: query_template(source, key) for key in DASHBOARD_QUERIES}
     with core.closing_database(core.connect(runtime.db,True)) as db:
-        fetch=lambda name:[dict(row) for row in db.execute(query_template(source,name))]
+        fetch=lambda name:[dict(row) for row in db.execute(queries[name])]
         stats=fetch('statsSql')[0]
         search=fetch('searchSql');health=fetch('healthSql');recovery=fetch('recoverySql')
         excluded=core.quality_exclusions(runtime,db)
@@ -39,8 +83,9 @@ def export_dashboard(runtime,template=None):
                     item['Quality_Excluded']=item.get('Quality_Excluded',0)+1
                     if 'Total_Local' in item:item['Total_Local']=max(0,(item['Total_Local'] or 0)-1)
                     if 'Word_Count' in item:item['Word_Count']=max(0,(item['Word_Count'] or 0)-word_count)
-                    if 'Est_Packs' in item:item['Est_Packs']=((item.get('Word_Count') or 0)+199999)//200000
                     if item.get('Total_YouTube'):item['Success_Rate']=str(round(100*item['Total_Local']/item['Total_YouTube'],1))+'%'
+        for item in health:
+            item['Est_Packs'] = core.estimate_pack_count(item.get('Word_Count'))
         count=lambda where:db.execute('SELECT count(*) FROM videos WHERE '+where).fetchone()[0]
         words=stats.get('totalWords') or 0;hours=stats.get('totalHours') or 0
         if hours<1 and words:hours=round(words/9000)
@@ -62,3 +107,18 @@ def export_dashboard(runtime,template=None):
         temporary.write_text(content,encoding='utf-8');os.replace(temporary,assets/name)
     core.atomic_json(runtime.database_dir/'health_report.json',health)
     return dict(refreshed=True,engine='python',channels=len(health),transcripts=values['totalVids'],quality_excluded=len(excluded))
+
+
+def main():
+    import argparse, sys
+    if hasattr(sys.stdout, 'reconfigure'):
+        sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--root', type=Path, default=Path(__file__).resolve().parent.parent)
+    args = parser.parse_args()
+    result = export_dashboard(core.Runtime(args.root))
+    print(json.dumps(result, ensure_ascii=False))
+
+
+if __name__ == '__main__':
+    main()

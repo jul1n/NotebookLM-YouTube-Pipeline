@@ -1,6 +1,7 @@
 {
   "execution": "manual_only",
   "verified_backup_retention": 3,
+  "daily_backup_retention": 7,
   "media_deletion_requires_batch_approval": true,
   "durable_artifacts": [
     "transcript",
@@ -15,5 +16,10 @@
   "deletion_requires_quality_review": true,
   "spoken_repetition_policy": "remove_adjacent_exact_repetitions_including_tics_and_emphasis",
   "spoken_repetition_preserve_numeric_content": true,
-  "compress_verified_backups": true
+  "compress_verified_backups": true,
+  "cookies_browser": "firefox:obcircqq.default-nightly",
+  "skip_shorts": true,
+  "min_video_duration_seconds": 60,
+  "inter_video_delay_min_seconds": 45.0,
+  "inter_video_delay_max_seconds": 90.0
 }

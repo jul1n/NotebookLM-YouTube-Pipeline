@@ -43,10 +43,11 @@ class PendingBatch:
         self.queue=json.loads((self.folder/'QUEUE.json').read_text(encoding='utf-8'))
         if len(self.queue)!=self.state['total']:raise ValueError('Queue changed')
 
-    def save(self):
+    def save(self, write_report=True):
         self.state['updated_at']=core.now()
         core.atomic_json(self.folder/'STATE.json',self.state)
-        self.report()
+        if write_report:
+            self.report()
 
     def report(self):
         counts=Counter(x['outcome'] for x in self.state['results'].values())
@@ -83,6 +84,10 @@ class PendingBatch:
         try:
             result=original(runtime,db,['--retries','0','--fragment-retries','0','--extractor-retries','0',*args],ident)
         except (OSError,ValueError,RuntimeError) as error:
+            if ident and 'members_only' in str(error):
+                self.state.pop('request_in_flight', None)
+                self.save()
+                raise  # Let core.sync handle this terminal status without a network retry.
             paused=db.execute("SELECT value FROM pipeline_control WHERE key='youtube_pause_until'").fetchone()
             if ident and (not paused or paused[0]<=core.now()):core.record_failure(db,ident,'ERR_DL_FAIL',24)
             self.state['blocked_reason']=str(error);self.save()
@@ -168,7 +173,7 @@ class PendingBatch:
                 blocked=False
                 for index in range(self.state['cursor'],len(self.queue)):
                     row=self.queue[index];ident=row['youtube_id'];self.state['current']=ident
-                    self.state['current_stage']='captions';self.save()
+                    self.state['current_stage']='captions';self.save(write_report=False)
                     with core.closing_database(core.connect(self.runtime.db,True)) as db:
                         current=db.execute("SELECT status,trim(COALESCE(transcript,'')) t FROM videos WHERE youtube_id=?",(ident,)).fetchone()
                         attempt=db.execute('SELECT next_attempt_at FROM pipeline_attempts WHERE youtube_id=?',(ident,)).fetchone()
@@ -210,7 +215,7 @@ class PendingBatch:
                                 outcome='network_blocked';blocked=True
                                 break
                     self.state['results'][ident]=dict(outcome=outcome,completed_at=core.now())
-                    self.state['cursor']=index+1;self.save()
+                    self.state['cursor']=index+1;self.save(write_report=(blocked or (index+1)%10==0 or index+1==len(self.queue)))
                     print(json.dumps(dict(processed=index+1,total=len(self.queue),id=ident,outcome=outcome),ensure_ascii=False),flush=True)
                     if blocked:break
                     if (index+1)%50==0:self.stage(f'backup_{index+1}',lambda:core.backup(self.runtime))

@@ -11,6 +11,16 @@ RESOURCES/cookies.txt
 *.m4a
 *.json.tmp
 DATABASE/*.db
+DATABASE/*.db-wal
+DATABASE/*.db-shm
+DATABASE/*.db-journal
+PIPELINE_V15.db
+PIPELINE_V15.db-wal
+PIPELINE_V15.db-shm
+PIPELINE_V15.db-journal
+cookie.txt
+cookies.txt
+*temp_cookies.txt
 DATABASE/sync_history_log.csv
 DATABASE/fetch_results.csv
 assets/transcripts/
@@ -48,8 +58,37 @@ DATABASE/oussama_standalone.csv
 DATABASE/quality_approvals/
 
 # Private one-night maintenance and reversible source archives
+_à_supprimer/
 DATABASE/night_runs/
 WORKING_ZONE/_LEGACY_RENDERED_GZ/
 WORKING_ZONE/_VERIFIED_TEXT_GZ/
 WORKING_ZONE/_TEXT_SOURCES_GZ/
 DATABASE/history_safeguards/
+
+# Local credentials, databases, logs and generated exports
+.env
+.env.*
+!.env.example
+vectors/
+rag_web_config.json
+llm_router_config.json
+llm_usage.json
+SCRIPTS/vps_deploy/data/
+SCRIPTS/vps_deploy/releases/
+SCRIPTS/vps_deploy/current
+DATABASE/*_status.json
+DATABASE/pending_runs/
+DATABASE/missing_uc_channels.md
+DATABASE/old_errors_diagnostic.md
+/assets/packs_*/
+/pipeline.log
+/channels_config.csv
+/health_report.json
+
+# Sélections privées et scripts personnalisés générés localement
+/DATABASE/channel_families.json
+/SCRIPTS/tampermonkey_youtube_channel_id.user.js
+/SCRIPTS/tampermonkey_transcript_helper.user.js
+/SCRIPTS/tampermonkey_youtube_video_collector.user.js
+/DATABASE/network_diagnostics/
+/AUDIT-2026-12-16.md

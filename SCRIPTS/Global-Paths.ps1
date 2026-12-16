@@ -1,4 +1,4 @@
-
+﻿
 # Global-Paths.ps1
 # Source of truth for all Pipeline v15 paths.
 
@@ -22,10 +22,24 @@ $HealthJs = Join-Path $ProjectRoot "health.js"
 # Binaries
 $BinDir = Join-Path $ResourcesDir "BIN"
 $CookieFile = Join-Path $ResourcesDir "cookie.txt"
+$LocalCookieDir = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "NotebookLM-Pipeline" } else { $null }
+$LocalCookieFile = if ($LocalCookieDir) { Join-Path $LocalCookieDir "cookie.txt" } else { $null }
+$PolicyFile = Join-Path $ProjectRoot "pipeline_policy.json"
+$CookiesBrowser = "firefox"
+if (Test-Path -LiteralPath $PolicyFile) {
+    try {
+        $pol = Get-Content -LiteralPath $PolicyFile -Raw | ConvertFrom-Json
+        if ($pol.cookies_browser) { $CookiesBrowser = [string]$pol.cookies_browser }
+    } catch {}
+}
 $YtDlp = Join-Path $BinDir "yt-dlp.exe"
-$YtDlpArgs = @("--cookies-from-browser", "firefox")
-if (Test-Path $CookieFile) {
-    $YtDlpArgs += @("--cookies", $CookieFile)
+if ($LocalCookieFile -and (Test-Path -LiteralPath $LocalCookieFile)) {
+    $CookieFile = $LocalCookieFile
+    $YtDlpArgs = @("--cookies", $LocalCookieFile)
+} elseif (Test-Path -LiteralPath $CookieFile) {
+    $YtDlpArgs = @("--cookies", $CookieFile)
+} else {
+    $YtDlpArgs = @("--cookies-from-browser", $CookiesBrowser)
 }
 $Sqlite = Join-Path $BinDir "sqlite3.exe"
 
