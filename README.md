@@ -1,44 +1,53 @@
-# NotebookLM YouTube Pipeline
+# NotebookLM YouTube Pipeline & RAG Local (V5)
 
-Pipeline Windows de découverte YouTube, récupération des sous-titres, transcription audio optionnelle et export de packs pour NotebookLM.
+Transformez vos chaînes YouTube préférées en **base de connaissances interrogeable (RAG hybride local sur CPU)** et en **packs thématiques prêts pour Google NotebookLM**.
 
-Le moteur Python conserve les entrées du menu PowerShell v15, SQLite et le dashboard local. Les médias et archives restent sur Google Drive. La base active et un cache temporaire peuvent être placés en local dans un budget partagé de **10 Go**, après copie vérifiée.
+## Nouveautés V5 (Autonome & Partageable)
+- **Zéro configuration manuelle** : au premier démarrage, la base SQLite (`data/PIPELINE_V15.db`) et l'index vectoriel local (`minishlab/potion-multilingual-128M` + USearch HNSW + SQLite FTS5) s'initialisent automatiquement (compatible Windows, macOS, Linux et Docker/VPS).
+- **Onglet « Chaînes & Capture »** : ajoutez vos URLs YouTube (`@chaine` ou playlist), définissez une famille thématique et un filtre de durée minimale (pour ignorer les clips courts), et lancez la découverte + la génération des packs NotebookLM en 1 clic.
+- **Script Tampermonkey Universel v5.0** (installable en 1 clic depuis l'interface web) : récupère dynamiquement sa file via `GET /api/queue`, envoie chaque transcription en temps réel (`POST /api/ingest`, mode SQLite WAL asynchrone `< 2 ms`), et mémorise définitivement les vidéos sans sous-titres (`POST /api/skip`).
+- **Modes IA avancés** :
+  - **RAG + Sources** (recherche hybride vectorielle + mots-clés `< 50 ms`)
+  - **Débat / Consensus d'experts** (compare accords et divergences entre chaînes)
+  - **📦 Pack NotebookLM sur mesure** (exporte en 1 clic les transcriptions complètes des meilleures vidéos sur n'importe quel sujet)
+  - **Routeur Cascade gratuit** (Groq → Gemini → OpenRouter → Qwen → Ollama local)
 
-Lire [le guide stockage et pipeline](STORAGE_AND_PIPELINE.md) avant la migration ou un nettoyage. Il détaille les commandes, les sauvegardes, les reprises après erreur et les limites du budget local.
+---
 
-## Démarrage
+## Démarrage rapide (3 étapes)
 
-Prérequis : Python 3.10+, PowerShell 7, yt-dlp et FFmpeg dans `RESOURCES/BIN`, sqlite3.exe pour les outils PowerShell du dashboard et une base existante `DATABASE/PIPELINE_V15.db`. Les transcriptions audio sont différées : le menu propose une liste de suivi des vidéos sans sous-titres exploitables.
+### Option 1 — Local (Windows / macOS / Linux)
+1. **Lancer l'application** :
+   - **Windows** : double-cliquez sur `start.bat`
+   - **macOS / Linux** : `./start.sh`
+2. **Ouvrir** http://127.0.0.1:8765 → onglet **Chaînes & Capture** :
+   - Ajoutez vos chaînes YouTube (ex. `https://www.youtube.com/@hubermanlab`), puis cliquez **🧩 Installer Tampermonkey Universel v5.0**.
+   - Ouvrez YouTube : le panneau flottant charge automatiquement votre file et alimente la base SQLite en direct.
+3. **Vectoriser & Interroger** :
+   - Onglet **Paramètres & Synchro** → cliquez **Synchroniser les nouvelles vidéos**, choisissez votre LLM (Ollama local ou clé gratuite Groq / Gemini / OpenRouter), puis posez vos questions dans **Interroger** !
 
-```powershell
-pwsh -NoProfile -File MASTER-COMMANDER-v15.ps1
+### Option 2 — Docker / VPS (partage sécurisé)
+```bash
+cp .env.example .env
+# Renseignez RAG_AUTH_TOKEN (et vos clés LLM optionnelles) dans .env
+docker compose up -d --build
 ```
+L'interface est protégée par jeton `Bearer` (`RAG_AUTH_TOKEN`).
 
-Les cookies, bases, médias, configuration personnelle et chemins propres à la machine ne doivent pas être envoyés sur GitHub.
+---
 
-## Packs TXT et recherche
-
-Tous les générateurs utilisent **495 000 mots par pack** par défaut, en comptant les titres et les liens. Les estimations par chaîne utilisent le nombre de mots avant regroupement et ajout des en-têtes.
-
-~~~powershell
-python SCRIPTS/pipeline_core.py packs
-python SCRIPTS/pipeline_core.py packs --channel "Nom de la chaîne"
-~~~
-
-Pour les familles, copier `DATABASE/channel_families.example.json` vers `DATABASE/channel_families.json`, adapter les préfixes à la base, puis exécuter `python SCRIPTS/generate_thematic_packs.py`.
-
-La recherche locale requiert le fichier de configuration `DATABASE/local-runtime.json`, une base v15 avec la colonne `word_count`, NumPy, FastEmbed et USearch. Le premier lancement peut télécharger le modèle. Les résumés peuvent transmettre des extraits aux fournisseurs LLM activés.
-
-~~~powershell
-python SCRIPTS/vector_rag.py index --channel "Nom de la chaîne"
-python SCRIPTS/vector_rag.py search "question" --top-k 6
-pwsh -NoProfile -File SCRIPTS/Launch-RagWeb.ps1
-~~~
-
-Les trois modèles dans `SCRIPTS/tampermonkey/` ont une file vide. Copier le modèle souhaité dans le dossier parent `SCRIPTS/` sans écraser une copie existante. Remplir `QUEUE` dans cette copie locale avant installation. Git ignore les copies personnalisées. Les scripts de tri et de copie de liens dans `SCRIPTS/` sont directement utilisables.
-
-## Tests hors ligne
+## Utilisation avancée (CLI & Google Drive)
+Si un fichier `DATABASE/local-runtime.json` est présent, le pipeline conserve automatiquement vos chemins personnalisés (ex. Google Drive pour les archives/packs + SSD local pour la base SQLite et les vecteurs). Voir [STORAGE_AND_PIPELINE.md](STORAGE_AND_PIPELINE.md) pour la gestion du budget stockage.
 
 ```powershell
+# Packs thématiques (d'après DATABASE/channel_families.json)
+python SCRIPTS/generate_thematic_packs.py
+
+# Indexation vectorielle incrémentale en CLI
+python SCRIPTS/vector_rag.py index
+
+# Tests unitaires hors ligne
 python -m unittest discover -s SCRIPTS -p "test_*.py" -v
 ```
+
+> Les cookies, bases personnelles, médias et clés API ne doivent jamais être poussés sur GitHub.

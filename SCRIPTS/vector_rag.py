@@ -50,17 +50,25 @@ STOPWORDS = {
 }
 
 
-def resolve_paths(root: Path | None = None) -> tuple[Path, Path]:
-    """Resolve (db_path, local_root) from DATABASE/local-runtime.json."""
+def resolve_paths(root: Path | None = None, *, portable_fallback: bool = False) -> tuple[Path, Path]:
+    """Resolve (db_path, local_root) from DATABASE/local-runtime.json, env vars, or portable <root>/data/."""
     if root is None:
         root = Path(__file__).resolve().parent.parent
+    env_db = os.environ.get("RAG_DB_PATH", "").strip()
+    env_local = os.environ.get("RAG_LOCAL_ROOT", "").strip()
+    if env_db and env_local:
+        return Path(env_db), Path(env_local)
     cfg_path = root / "DATABASE" / "local-runtime.json"
-    if not cfg_path.exists():
-        raise FileNotFoundError(f"local-runtime.json introuvable: {cfg_path}")
-    cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
-    db_path = Path(cfg["DatabasePath"])
-    local_root = Path(cfg["LocalRoot"])
-    return db_path, local_root
+    if cfg_path.exists():
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+        db_path = Path(cfg["DatabasePath"])
+        local_root = Path(cfg["LocalRoot"])
+        return db_path, local_root
+    if portable_fallback:
+        local_root = root / "data"
+        local_root.mkdir(parents=True, exist_ok=True)
+        return local_root / "PIPELINE_V15.db", local_root
+    raise FileNotFoundError(f"local-runtime.json introuvable: {cfg_path}")
 
 
 def model_slug(model_name: str) -> str:

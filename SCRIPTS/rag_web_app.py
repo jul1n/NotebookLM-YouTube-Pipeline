@@ -41,6 +41,17 @@ if str(SCRIPTS_DIR) not in sys.path:
 import vector_rag as vrag
 import llm_router as router_mod
 import summarize_corpus as sum_mod
+import ingest_engine as ing_mod
+
+DEBATE_SYSTEM_PROMPT = (
+    "Tu es un analyste de recherche expert. Réponds dans la langue de la question (français par défaut) "
+    "en t'appuyant UNIQUEMENT sur les extraits de vidéos fournis, issus de différentes chaînes/experts. "
+    "Structure ta réponse en 4 parties claires :\n"
+    "1. **Points de consensus** (ce sur quoi les experts se rejoignent)\n"
+    "2. **Divergences & nuances** (les désaccords, angles différents ou limites selon les intervenants)\n"
+    "3. **Recommandations / idées concrètes** à retenir\n"
+    "4. **Sources citées** en utilisant [1], [2], etc. à chaque affirmation."
+)
 
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
@@ -101,12 +112,21 @@ class RagService:
             self.local_root = Path(os.environ.get("RAG_STATE_DIR", vector_dir.parent.parent))
             self.vec_dir = vector_dir
         else:
-            r_db, r_local = vrag.resolve_paths(self.root)
+            r_db, r_local = vrag.resolve_paths(self.root, portable_fallback=True)
             self.db_path = db_path or r_db
             self.local_root = r_local
             self.vec_dir = vector_dir or vrag.vector_dir_for(r_local, model_name)
 
+        if not self.db_path.exists():
+            ing_mod.ensure_db_schema(self.db_path)
+
         self.config_path = self.local_root / "rag_web_config.json"
+        self.ingest = ing_mod.IngestEngine(
+            root=self.root,
+            db_path=self.db_path,
+            local_root=self.local_root,
+            start_writer=not self.external_paths,
+        )
         self._lock = threading.RLock()
         self._sync_lock = threading.Lock()
         self.sync_state: dict[str, Any] = {
@@ -146,9 +166,10 @@ class RagService:
             for key, default in DEFAULT_CONFIG.items():
                 if isinstance(default, str) and not isinstance(updated[key], str):
                     raise ValueError("Paramètre texte invalide")
-            updated["base_url"] = validated_url(updated["base_url"])
-            if updated["provider"] not in {"ollama", "openai"}:
+            if updated["provider"] not in {"ollama", "openai", "cascade"}:
                 raise ValueError("Fournisseur inconnu")
+            if updated["provider"] != "cascade":
+                updated["base_url"] = validated_url(updated["base_url"])
             if (updated["base_url"] != self.config["base_url"].rstrip("/") or
                     updated["provider"] != self.config["provider"]) and "api_key" not in updates:
                 updated["api_key"] = ""
@@ -234,7 +255,7 @@ class RagService:
             db_totals = main_con.execute(
                 """
                 SELECT COUNT(*) AS total_videos,
-                       SUM(CASE WHEN COALESCE(word_count, 0) > 0 THEN 1 ELSE 0 END) AS transcribed,
+                       SUM(CASE WHEN trim(coalesce(transcript, '')) != '' THEN 1 ELSE 0 END) AS transcribed,
                        SUM(CASE WHEN status = 'PENDING' THEN 1 ELSE 0 END) AS pending,
                        SUM(COALESCE(word_count, 0)) AS words
                 FROM videos
@@ -255,7 +276,7 @@ class RagService:
                 """
                 SELECT c.prefix,
                        COUNT(v.id) AS total_videos,
-                       SUM(CASE WHEN COALESCE(v.word_count, 0) > 0 THEN 1 ELSE 0 END) AS transcribed,
+                       SUM(CASE WHEN trim(coalesce(v.transcript, '')) != '' THEN 1 ELSE 0 END) AS transcribed,
                        SUM(CASE WHEN v.status = 'PENDING' THEN 1 ELSE 0 END) AS pending,
                        SUM(COALESCE(v.word_count, 0)) AS words
                 FROM channels c
@@ -350,9 +371,9 @@ class RagService:
                 2,
             )
 
-        transcribed_total = int(db_totals["transcribed"] or vec_total_videos)
+        transcribed_total = max(int(db_totals["transcribed"] or 0), vec_total_videos)
         delta_to_vectorize = max(0, transcribed_total - vec_total_videos)
-        sync_pct = round((vec_total_videos / transcribed_total * 100), 2) if transcribed_total else 100.0
+        sync_pct = min(100.0, round((vec_total_videos / transcribed_total * 100), 2)) if transcribed_total else 100.0
 
         channels_list = []
         for item in ch_main.values():
@@ -500,6 +521,32 @@ class RagService:
         if config_override:
             cfg.update({k: v for k, v in config_override.items() if v is not None})
         prov = str(cfg.get("provider", "ollama")).lower()
+        if prov == "cascade":
+            t0 = time.perf_counter()
+            res = self.router.complete(
+                messages,
+                temperature=float(cfg.get("temperature", 0.2)),
+                max_tokens=int(cfg.get("max_tokens", 700)),
+            )
+            if not res.get("ok"):
+                raise RuntimeError("Routeur cascade indisponible: " + " | ".join(res.get("errors") or ["aucun fournisseur actif"]))
+            text = res.get("text") or ""
+            if text:
+                yield ("token", text)
+            total_s = max(0.001, time.perf_counter() - t0)
+            toks = int(res.get("out_tokens") or max(1, len(text.split())))
+            yield (
+                "metrics",
+                {
+                    "model": f"{res.get('tier_id', 'cascade')}:{res.get('model', '')}",
+                    "provider": "cascade",
+                    "ttft_s": round(total_s, 2),
+                    "total_s": round(total_s, 2),
+                    "tokens": toks,
+                    "tok_per_sec": round(toks / total_s, 1),
+                },
+            )
+            return
         base_url = str(cfg.get("base_url", "http://127.0.0.1:11434")).rstrip("/")
         model = str(cfg.get("model", "qwen2.5:1.5b"))
         temp = float(cfg.get("temperature", 0.2))
@@ -611,7 +658,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>NotebookLM RAG — Base YouTube 55 Chaînes</title>
+<title>NotebookLM RAG — Base YouTube Universelle</title>
 <style>
   :root {
     --bg: #0b1020; --panel: #131b2e; --panel2: #1a243d; --border: #263354;
@@ -705,6 +752,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   </div>
   <nav>
     <button id="tab-chat-btn" class="active" onclick="showTab('chat')">Interroger</button>
+    <button id="tab-channels-btn" onclick="showTab('channels')">Chaînes & Capture</button>
     <button id="tab-settings-btn" onclick="showTab('settings')">Paramètres & Synchro</button>
   </nav>
 </header>
@@ -715,23 +763,27 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div class="card">
       <div class="row" style="margin-bottom:10px">
         <select id="channel-select" style="min-width:240px;flex:1">
-          <option value="">Toutes les chaînes (55)</option>
+          <option value="">Toutes les chaînes</option>
         </select>
         <select id="mode-select">
           <option value="rag">Réponse IA (RAG + Sources)</option>
+          <option value="debate">Débat / Consensus d’experts</option>
           <option value="search">Recherche seule (instantanée)</option>
           <option value="summary">Synthèse globale (Résumés)</option>
         </select>
-        <input id="topk-input" type="number" min="1" max="15" value="6" style="width:78px" title="Nombre de sources">
+        <input id="topk-input" type="number" min="1" max="20" value="6" style="width:78px" title="Nombre de sources">
       </div>
-      <textarea id="query-input" placeholder="Posez une question en français ou en anglais sur vos 24 365 vidéos… (Ctrl+Entrée pour envoyer)"></textarea>
+      <textarea id="query-input" placeholder="Posez une question en français ou en anglais sur votre base YouTube… (Ctrl+Entrée pour envoyer)"></textarea>
       <div class="row" style="margin-top:10px;justify-content:space-between">
         <div class="chips">
-          <span class="chip" onclick="useSample('Quelles idées de business ennuyeux et rentables reviennent souvent dans My First Million ?','My First Million')">Idées business (MFM)</span>
-          <span class="chip" onclick="useSample('Comment apprendre rapidement une nouvelle langue ou compétence selon Tim Ferriss ?','Tim Ferriss')">Apprentissage rapide (Tim Ferriss)</span>
-          <span class="chip" onclick="useSample('Quels sont les meilleurs protocoles scientifiques pour améliorer le sommeil et la longévité ?','')">Sommeil & longévité (Global)</span>
+          <span class="chip" onclick="useSample('Quelles idées de business ennuyeux et rentables reviennent souvent ?','')">Idées business</span>
+          <span class="chip" onclick="useSample('Quels sont les points d’accord et de désaccord sur le sommeil et la longévité ?','','debate')">Débat : Sommeil & longévité</span>
+          <span class="chip" onclick="useSample('Comment apprendre rapidement une nouvelle compétence ou langue ?','')">Apprentissage rapide</span>
         </div>
-        <button id="send-btn" class="primary" onclick="runQuery()">Envoyer</button>
+        <div class="row">
+          <button id="topic-pack-btn" class="secondary" onclick="downloadTopicPack()" title="Générer un fichier .txt NotebookLM prêt à importer sur ce sujet">📦 Pack NotebookLM</button>
+          <button id="send-btn" class="primary" onclick="runQuery()">Envoyer</button>
+        </div>
       </div>
     </div>
 
@@ -747,7 +799,72 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
   </section>
 
-  <!-- TAB 2: SETTINGS & SYNC -->
+  <!-- TAB 2: CHANNELS & CAPTURE -->
+  <section id="tab-channels" class="hidden">
+    <div class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:10px">
+        <h3 style="margin:0">Capture navigateur & Packs NotebookLM</h3>
+        <div class="row">
+          <a href="/tampermonkey/notebooklm-universal.user.js" target="_blank" style="text-decoration:none">
+            <button class="primary" type="button">🧩 Installer Tampermonkey Universel v5.0</button>
+          </a>
+          <button id="packs-btn" class="secondary" onclick="startPacksJob()">📦 Régénérer packs thématiques</button>
+        </div>
+      </div>
+      <div id="capture-summary" style="font-size:.88rem;color:var(--muted);margin-bottom:8px">Chargement de la file dynamique…</div>
+      <div id="packs-log-wrap" class="hidden">
+        <div style="font-size:.8rem;color:var(--muted);margin-bottom:4px">Journal génération packs NotebookLM :</div>
+        <pre id="packs-log" class="log"></pre>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3 style="margin:0 0 12px">Ajouter une chaîne ou playlist YouTube</h3>
+      <div class="form-grid">
+        <label class="field">Nom de la chaîne
+          <input id="add-ch-name" type="text" placeholder="Ex. Huberman Lab">
+        </label>
+        <label class="field">URL YouTube (@chaîne ou playlist)
+          <input id="add-ch-url" type="text" placeholder="https://www.youtube.com/@hubermanlab">
+        </label>
+        <label class="field">Famille thématique (pack NotebookLM)
+          <input id="add-ch-fam" type="text" list="families-datalist" placeholder="packs_sciences_sante">
+          <datalist id="families-datalist"></datalist>
+        </label>
+        <label class="field">Ignorer clips &lt; X min (0 = tout garder)
+          <input id="add-ch-min" type="number" min="0" max="240" value="0">
+        </label>
+      </div>
+      <div class="row" style="margin-top:12px">
+        <button id="add-ch-btn" class="primary" onclick="addChannel()">Ajouter & Découvrir les vidéos</button>
+        <span id="add-ch-msg" style="font-size:.86rem;color:var(--muted)"></span>
+      </div>
+      <div id="disc-log-wrap" class="hidden" style="margin-top:10px">
+        <div style="font-size:.8rem;color:var(--muted);margin-bottom:4px">Journal découverte YouTube :</div>
+        <pre id="disc-log" class="log"></pre>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:10px">
+        <h3 style="margin:0">Bibliothèque des chaînes (<span id="ch-manage-count">0</span>)</h3>
+        <button class="secondary" onclick="loadChannelsManage()">Actualiser</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Chaîne</th><th>Famille</th><th>Transcrites</th><th>Reste en file</th>
+              <th>Sans ST</th><th>Filtre clips</th><th>Mots</th><th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="ch-manage-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 3: SETTINGS & SYNC -->
   <section id="tab-settings" class="hidden">
     <div class="card">
       <div class="row" style="justify-content:space-between;margin-bottom:12px">
@@ -779,16 +896,20 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div class="row" style="justify-content:space-between;margin-bottom:12px">
         <h3 style="margin:0">Configuration du LLM (Local CPU / VPS)</h3>
         <div class="row">
-          <button class="secondary" onclick="applyPreset('ollama')">Preset Ollama</button>
-          <button class="secondary" onclick="applyPreset('lmstudio')">Preset LM Studio</button>
-          <button class="secondary" onclick="applyPreset('openai')">Preset API / VPS</button>
+          <button class="secondary" onclick="applyPreset('cascade')">Preset Cascade Gratuit</button>
+          <button class="secondary" onclick="applyPreset('groq')">Groq</button>
+          <button class="secondary" onclick="applyPreset('gemini')">Gemini</button>
+          <button class="secondary" onclick="applyPreset('openrouter')">OpenRouter</button>
+          <button class="secondary" onclick="applyPreset('ollama')">Ollama</button>
+          <button class="secondary" onclick="applyPreset('lmstudio')">LM Studio</button>
         </div>
       </div>
       <div class="form-grid">
         <label class="field">Fournisseur
           <select id="cfg-provider">
+            <option value="cascade">Routeur Cascade Auto (Groq → Gemini → OpenRouter → Ollama)</option>
             <option value="ollama">Ollama (/api/chat)</option>
-            <option value="openai">OpenAI / LM Studio (/v1/chat/completions)</option>
+            <option value="openai">OpenAI / Groq / Gemini / LM Studio (/v1/chat/completions)</option>
           </select>
         </label>
         <label class="field">URL serveur LLM
@@ -829,15 +950,123 @@ function apiHeaders(extra = {}) {
 }
 function showTab(name) {
   document.getElementById('tab-chat').classList.toggle('hidden', name !== 'chat');
+  document.getElementById('tab-channels').classList.toggle('hidden', name !== 'channels');
   document.getElementById('tab-settings').classList.toggle('hidden', name !== 'settings');
   document.getElementById('tab-chat-btn').classList.toggle('active', name === 'chat');
+  document.getElementById('tab-channels-btn').classList.toggle('active', name === 'channels');
   document.getElementById('tab-settings-btn').classList.toggle('active', name === 'settings');
+  if (name === 'channels') loadChannelsManage();
   if (name === 'settings') { loadStatus(); loadConfig(); }
 }
-function useSample(q, ch) {
+function useSample(q, ch, mode) {
   document.getElementById('query-input').value = q;
   document.getElementById('channel-select').value = ch;
+  if (mode) document.getElementById('mode-select').value = mode;
   runQuery();
+}
+async function downloadTopicPack() {
+  const q = document.getElementById('query-input').value.trim();
+  if (!q) { alert('Saisissez d’abord un sujet ou une question.'); return; }
+  const channel = document.getElementById('channel-select').value || null;
+  const btn = document.getElementById('topic-pack-btn');
+  const prevTxt = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = '⏳ Compilation…';
+  try {
+    const r = await fetch('/api/pack/topic', {
+      method: 'POST', headers: apiHeaders(),
+      body: JSON.stringify({ query: q, channel, top_k: 15 })
+    });
+    const data = await r.json();
+    if (!r.ok || !data.ok) { alert('Erreur : ' + (data.error || r.status)); return; }
+    const blob = new Blob([data.content], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = data.filename;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+    const ansCard = document.getElementById('answer-card');
+    ansCard.classList.remove('hidden');
+    document.getElementById('answer-box').textContent =
+      `📦 Pack NotebookLM téléchargé : ${data.filename}\n` +
+      `${data.stats.videos} vidéos complètes · ${data.stats.words.toLocaleString('fr-FR')} mots (prêt à glisser dans NotebookLM).`;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = prevTxt;
+  }
+}
+async function loadChannelsManage() {
+  const r = await fetch('/api/channels/manage', { headers: apiHeaders() });
+  if (!r.ok) return;
+  const data = await r.json();
+  document.getElementById('ch-manage-count').textContent = (data.channels || []).length;
+  document.getElementById('capture-summary').innerHTML =
+    `File dynamique active : <b>${(data.total_remaining_queue || 0).toLocaleString('fr-FR')} vidéos en attente</b> · ` +
+    `Marquées sans sous-titres/indispo : <b>${data.permanently_skipped || 0}</b> · ` +
+    `Endpoint Tampermonkey : <code>${location.origin}/api/queue</code>`;
+  const dl = document.getElementById('families-datalist');
+  dl.innerHTML = (data.families || []).map(f => `<option value="${esc(f)}">`).join('');
+  document.getElementById('ch-manage-tbody').innerHTML = (data.channels || []).map(c => `
+    <tr>
+      <td><b>${esc(c.prefix)}</b></td>
+      <td>${esc(c.family || '—')}</td>
+      <td>${c.transcribed.toLocaleString('fr-FR')}</td>
+      <td>${c.remaining_queue > 0 ? '<span class="pill warn">' + c.remaining_queue + '</span>' : '<span class="pill">0</span>'}</td>
+      <td>${c.skipped}</td>
+      <td>${c.min_duration_min > 0 ? '&ge; ' + c.min_duration_min + 'm' : 'Tous'}</td>
+      <td>${Math.round((c.words || 0) / 1000).toLocaleString('fr-FR')}k</td>
+      <td>${c.yt_url ? `<button class="secondary" style="padding:4px 8px;font-size:.78rem" onclick="discoverChannel('${esc(c.prefix).replace(/'/g, "\\\\'")}','${esc(c.yt_url).replace(/'/g, "\\\\'")}')">🔍 Scanner</button>` : '—'}</td>
+    </tr>
+  `).join('');
+
+  const dj = data.discovery_job || {};
+  const dWrap = document.getElementById('disc-log-wrap');
+  if (dj.running || (dj.log_tail && dj.log_tail.length)) {
+    dWrap.classList.remove('hidden');
+    document.getElementById('disc-log').textContent = (dj.log_tail || []).join('\n');
+  }
+  const pj = data.packs_job || {};
+  document.getElementById('packs-btn').disabled = !!pj.running;
+  const pWrap = document.getElementById('packs-log-wrap');
+  if (pj.running || (pj.log_tail && pj.log_tail.length)) {
+    pWrap.classList.remove('hidden');
+    document.getElementById('packs-log').textContent = (pj.log_tail || []).join('\n');
+  }
+  if (dj.running || pj.running) setTimeout(loadChannelsManage, 3000);
+}
+async function addChannel() {
+  const prefix = document.getElementById('add-ch-name').value.trim();
+  const yt_url = document.getElementById('add-ch-url').value.trim();
+  const family = document.getElementById('add-ch-fam').value.trim();
+  const min_duration_min = parseInt(document.getElementById('add-ch-min').value || '0', 10);
+  const msg = document.getElementById('add-ch-msg');
+  if (!prefix || !yt_url) { msg.textContent = 'Nom et URL YouTube requis.'; return; }
+  msg.textContent = 'Enregistrement et découverte en cours…';
+  const r = await fetch('/api/channels/add', {
+    method: 'POST', headers: apiHeaders(),
+    body: JSON.stringify({ prefix, yt_url, family, min_duration_min })
+  });
+  const data = await r.json();
+  if (!r.ok || !data.ok) { msg.textContent = 'Erreur : ' + (data.error || r.status); return; }
+  msg.textContent = `Chaîne "${prefix}" ajoutée ! Découverte lancée en arrière-plan.`;
+  document.getElementById('add-ch-name').value = '';
+  document.getElementById('add-ch-url').value = '';
+  loadChannelsManage();
+}
+async function discoverChannel(prefix, yt_url) {
+  const r = await fetch('/api/channels/discover', {
+    method: 'POST', headers: apiHeaders(),
+    body: JSON.stringify({ prefix, yt_url })
+  });
+  const data = await r.json();
+  if (data.started) loadChannelsManage();
+  else alert(data.reason || data.error || 'Découverte impossible');
+}
+async function startPacksJob() {
+  const r = await fetch('/api/packs/generate', { method: 'POST', headers: apiHeaders(), body: '{}' });
+  const data = await r.json();
+  if (data.started) loadChannelsManage();
+  else alert(data.reason || data.error || 'Génération indisponible');
 }
 function esc(s) {
   return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -1000,7 +1229,23 @@ async function loadConfig(response) {
 }
 
 function applyPreset(p) {
-  if (p === 'ollama') {
+  if (p === 'cascade') {
+    document.getElementById('cfg-provider').value = 'cascade';
+    document.getElementById('cfg-url').value = 'http://127.0.0.1:11434';
+    document.getElementById('cfg-model').value = 'auto-cascade';
+  } else if (p === 'groq') {
+    document.getElementById('cfg-provider').value = 'openai';
+    document.getElementById('cfg-url').value = 'https://api.groq.com/openai/v1';
+    document.getElementById('cfg-model').value = 'llama-3.3-70b-versatile';
+  } else if (p === 'gemini') {
+    document.getElementById('cfg-provider').value = 'openai';
+    document.getElementById('cfg-url').value = 'https://generativelanguage.googleapis.com/v1beta/openai';
+    document.getElementById('cfg-model').value = 'gemini-2.5-flash';
+  } else if (p === 'openrouter') {
+    document.getElementById('cfg-provider').value = 'openai';
+    document.getElementById('cfg-url').value = 'https://openrouter.ai/api/v1';
+    document.getElementById('cfg-model').value = 'qwen/qwen3-32b:free';
+  } else if (p === 'ollama') {
     document.getElementById('cfg-provider').value = 'ollama';
     document.getElementById('cfg-url').value = 'http://127.0.0.1:11434';
     document.getElementById('cfg-model').value = 'qwen2.5:1.5b';
@@ -1090,10 +1335,17 @@ def make_handler(service: RagService):
 
         timeout = 20
 
+        def _is_capture_path(self) -> bool:
+            p = urllib.parse.urlparse(self.path).path
+            return p in {"/health", "/api/queue", "/api/ingest", "/api/skip"}
+
         def _check_auth(self) -> bool:
             host = self.headers.get("Host", "").lower()
-            origin = self.headers.get("Origin")
-            if not host or (origin and origin.lower() not in {"http://" + host, "https://" + host}):
+            origin = (self.headers.get("Origin") or "").lower()
+            allowed_origins = {"http://" + host, "https://" + host}
+            if self._is_capture_path():
+                allowed_origins |= {"https://www.youtube.com", "https://youtube.com"}
+            if not host or (origin and origin not in allowed_origins):
                 self.send_error(403)
                 return False
             if not service.auth_token:
@@ -1109,11 +1361,23 @@ def make_handler(service: RagService):
             return False
 
         def end_headers(self):
+            origin = self.headers.get("Origin", "")
+            if self._is_capture_path() and origin.lower() in {"https://www.youtube.com", "https://youtube.com"}:
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Referrer-Policy", "no-referrer")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
             super().end_headers()
+
+        def do_OPTIONS(self) -> None:
+            if not self._is_capture_path():
+                self.send_error(405)
+                return
+            self.send_response(204)
+            self.end_headers()
 
         def _send_json(self, obj: Any, status: int = 200) -> None:
             raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -1123,16 +1387,15 @@ def make_handler(service: RagService):
             self.end_headers()
             self.wfile.write(raw)
 
-        def _read_json(self) -> dict[str, Any]:
+        def _read_json(self, max_bytes: int = 65536) -> dict[str, Any]:
             if self.headers.get_content_type() != "application/json" or "Transfer-Encoding" in self.headers:
                 raise ValueError
             if len(self.headers.get_all("Content-Length", [])) != 1:
                 raise ValueError
             length = int(self.headers["Content-Length"])
-            if not 0 < length <= 65536:
-                # Read at most one extra byte beyond the limit. Never allocate using an unchecked length.
-                if length > 65536:
-                    self.rfile.read(65537)
+            if not 0 < length <= max_bytes:
+                if length > max_bytes:
+                    self.rfile.read(min(length, max_bytes + 1))
                 raise ValueError
             body = json.loads(self.rfile.read(length).decode("utf-8"))
             if not isinstance(body, dict):
@@ -1148,7 +1411,24 @@ def make_handler(service: RagService):
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
             if path == "/health":
-                self._send_json({"ok": True, "vectors": len(service.index) if service.index else 0})
+                self._send_json({
+                    "ok": True,
+                    "vectors": len(service.index) if service.index else 0,
+                    "db_total": service.ingest.cached_db_total,
+                    "queued_writes": service.ingest._write_queue.qsize(),
+                })
+                return
+            if path == "/tampermonkey/notebooklm-universal.user.js":
+                tm_path = SCRIPTS_DIR / "tampermonkey_universal_v5.user.js"
+                if not tm_path.is_file():
+                    self._send_json({"error": "Userscript introuvable"}, 404)
+                    return
+                raw = tm_path.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/javascript; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
                 return
             if path == "/" or path == "/index.html":
                 raw = HTML_PAGE.encode("utf-8")
@@ -1159,6 +1439,16 @@ def make_handler(service: RagService):
                 self.wfile.write(raw)
                 return
             if not self._check_auth():
+                return
+            if path == "/api/queue":
+                qs = urllib.parse.parse_qs(parsed.query)
+                ch = qs.get("channel", [None])[0] or None
+                lim_raw = qs.get("limit", [None])[0]
+                lim = int(lim_raw) if lim_raw and lim_raw.isdigit() else None
+                self._send_json(service.ingest.build_queue(channel=ch, limit=lim))
+                return
+            if path == "/api/channels/manage":
+                self._send_json(service.ingest.list_channels_manage())
                 return
             if path == "/api/status":
                 self._send_json(service.get_sync_status())
@@ -1186,8 +1476,51 @@ def make_handler(service: RagService):
         def do_POST(self) -> None:
             path = urllib.parse.urlparse(self.path).path
             try:
-                body = self._read_json()
+                max_bytes = 4 * 1024 * 1024 if path == "/api/ingest" else 65536
+                body = self._read_json(max_bytes=max_bytes)
                 if not self._check_auth():
+                    return
+                if path == "/api/ingest":
+                    res = service.ingest.enqueue_ingest(body)
+                    self._send_json(res, 200 if res.get("ok") else 400)
+                    return
+                if path == "/api/skip":
+                    res = service.ingest.enqueue_skip(body)
+                    self._send_json(res, 200 if res.get("ok") else 400)
+                    return
+                if path == "/api/channels/add":
+                    res = service.ingest.add_channel(
+                        prefix=str(body.get("prefix") or ""),
+                        yt_url=str(body.get("yt_url") or ""),
+                        family=str(body.get("family") or ""),
+                        min_duration_min=int(body.get("min_duration_min") or 0),
+                        auto_discover=bool(body.get("auto_discover", True)),
+                    )
+                    self._send_json(res)
+                    return
+                if path == "/api/channels/discover":
+                    res = service.ingest.start_discovery_job(
+                        prefix=str(body.get("prefix") or ""),
+                        yt_url=str(body.get("yt_url") or ""),
+                    )
+                    self._send_json(res)
+                    return
+                if path == "/api/packs/generate":
+                    self._send_json(service.ingest.start_packs_job())
+                    return
+                if path == "/api/pack/topic":
+                    q = str(body.get("query") or "").strip()
+                    if not q:
+                        raise ValueError("query requis")
+                    search_res = service.search(
+                        q,
+                        channel=body.get("channel") or None,
+                        top_k=max(5, min(20, int(body.get("top_k") or 15))),
+                        max_per_video=1,
+                    )
+                    hits = search_res.get("hits") or []
+                    fname, content, stats = service.ingest.build_topic_pack(query=q, hits=hits)
+                    self._send_json({"ok": True, "filename": fname, "content": content, "stats": stats})
                     return
                 if path == "/api/config":
                     self._send_json(service.save_config(body))
@@ -1213,9 +1546,10 @@ def make_handler(service: RagService):
                             updates["tiers"] = list(tiers.values())
                         self._send_json(public_config(service.router.save_config(updates)))
                     return
-            except (TypeError, ValueError, OverflowError, KeyError, RecursionError):
+            except (TypeError, ValueError, OverflowError, KeyError, RecursionError) as e:
                 self.close_connection = True
-                self._send_json({"error": "Corps JSON ou paramètres invalides (64 Kio maximum)"}, 400)
+                msg = str(e).strip() or "Corps JSON ou paramètres invalides"
+                self._send_json({"error": msg}, 400)
                 return
             if path == "/api/sync/start":
                 self._send_json(service.start_incremental_sync(body.get("channel")))
@@ -1285,6 +1619,14 @@ def make_handler(service: RagService):
                         for r in srows
                     ]
                     search_res = {"search_ms": round((time.perf_counter() - summary_start) * 1000, 1), "hits": hits}
+                elif mode == "debate":
+                    search_res = service.search(
+                        q,
+                        channel=ch,
+                        top_k=max(8, min(20, int(body.get("top_k") or 10))),
+                        max_per_video=1,
+                    )
+                    hits = search_res.get("hits", [])
                 else:
                     search_res = service.search(
                         q,
@@ -1306,8 +1648,9 @@ def make_handler(service: RagService):
                     f"Extraits pertinents de la base YouTube :\n\n"
                     + "\n\n---\n\n".join(context_blocks)
                 )
+                sys_prompt = DEBATE_SYSTEM_PROMPT if mode == "debate" else service.config["system_prompt"]
                 messages = [
-                    {"role": "system", "content": service.config["system_prompt"]},
+                    {"role": "system", "content": sys_prompt},
                     {"role": "user", "content": user_prompt},
                 ]
 
@@ -1329,7 +1672,16 @@ def make_handler(service: RagService):
                         elif kind == "metrics":
                             send_ev({"type": "metrics", "metrics": val})
                 except Exception as e:
-                    send_ev({"type": "error", "error": str(e)})
+                    err_s = str(e)
+                    if "10061" in err_s or "Connection refused" in err_s:
+                        prov = service.config.get("provider", "ollama")
+                        url = service.config.get("base_url", "")
+                        err_s = (
+                            f"Le serveur LLM ({prov} — {url}) ne répond pas. "
+                            "Démarrez Ollama / LM Studio, ou sélectionnez un fournisseur cloud "
+                            "(Groq, Gemini, OpenRouter ou Cascade) dans « Paramètres & Synchro »."
+                        )
+                    send_ev({"type": "error", "error": err_s})
                 send_ev({"type": "done"})
                 return
 

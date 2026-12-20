@@ -1,0 +1,18 @@
+services:
+  notebooklm-rag:
+    build: .
+    container_name: notebooklm-rag
+    restart: unless-stopped
+    ports:
+      - "8765:8765"
+    env_file:
+      - .env
+    environment:
+      - RAG_HOST=0.0.0.0
+      - RAG_PORT=8765
+      - RAG_DB_PATH=/app/data/PIPELINE_V15.db
+      - RAG_LOCAL_ROOT=/app/data
+    volumes:
+      - ./data:/app/data
+      - ./assets:/app/assets
+      - ./DATABASE:/app/DATABASE
