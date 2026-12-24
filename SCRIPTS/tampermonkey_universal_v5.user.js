@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         NotebookLM — Capture Universelle v5.0 (File Dynamique + SQLite Temps Réel)
 // @namespace    notebooklm-pipeline
-// @version      5.0
+// @version      5.1
 // @description  Script universel sans file codée en dur : récupère la file en direct depuis votre app NotebookLM RAG (/api/queue), envoie chaque transcription en temps réel (/api/ingest) et marque définitivement les vidéos sans sous-titres (/api/skip).
 // @match        https://www.youtube.com/*
 // @grant        GM_getValue
@@ -20,6 +20,8 @@
   const KEY_DONE_IDS  = 'nlm_v5u_done_ids';
   const KEY_SKIP      = 'nlm_v5u_skipped';
   const KEY_DEFER     = 'nlm_v5u_deferred';
+  const KEY_FAILS     = 'nlm_v5u_failures';
+  const MAX_FAILS     = 4; // lectures ratées avant d'écarter une vidéo pour toujours
   const KEY_CFG       = 'nlm_v5u_config';
   const KEY_BATCH_CNT = 'nlm_v5u_batch_count';
   const KEY_PAUSE_END = 'nlm_v5u_pause_until_ms';
@@ -35,6 +37,7 @@
   Object.keys(collected).forEach(id => doneIds.add(id));
   let skipped   = loadObj(KEY_SKIP, {});
   let deferred  = loadArr(KEY_DEFER);
+  let failures  = loadObj(KEY_FAILS);
   let cfg = Object.assign({
     serverUrl: 'http://127.0.0.1:8765',
     authToken: '',
@@ -120,10 +123,18 @@
 
   function deferVideo(vid, reason = 'no_transcript') {
     if (!vid || doneIds.has(vid) || skipped[vid]) return false;
-    if (deferred.includes(vid)) {
-      markPermanentSkip(vid, reason);
-      return true;
+    // Un report demandé à la main n'est pas un échec de lecture.
+    if (reason !== 'manual_defer') {
+      failures[vid] = (failures[vid] || 0) + 1;
+      const giveUp = failures[vid] >= MAX_FAILS;
+      if (giveUp) delete failures[vid];
+      saveObj(KEY_FAILS, failures);
+      if (giveUp) {
+        markPermanentSkip(vid, reason);
+        return true;
+      }
     }
+    deferred = deferred.filter(id => id !== vid);
     deferred.push(vid);
     saveArr(KEY_DEFER, deferred);
     return false;

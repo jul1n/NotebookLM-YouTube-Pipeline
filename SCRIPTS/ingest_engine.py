@@ -112,6 +112,42 @@ def ensure_db_schema(db_path: Path) -> None:
         conn.commit()
     finally:
         conn.close()
+    ensure_search_table(db_path)
+
+
+def ensure_search_table(db_path: Path) -> None:
+    """Crée la table de recherche par mots-clés si elle manque, et y range les vidéos déjà présentes."""
+    conn = sqlite3.connect(str(db_path), timeout=30)
+    try:
+        names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE name IN ('videos', 'videos_fts')")}
+        if "videos" not in names or "videos_fts" in names:
+            return
+        conn.executescript(
+            """
+            BEGIN;
+            CREATE VIRTUAL TABLE videos_fts USING fts5(
+                youtube_id UNINDEXED, title, transcript, content='videos', content_rowid='id'
+            );
+            CREATE TRIGGER IF NOT EXISTS videos_ai AFTER INSERT ON videos BEGIN
+                INSERT INTO videos_fts(rowid, youtube_id, title, transcript)
+                VALUES (new.id, new.youtube_id, new.title, new.transcript);
+            END;
+            CREATE TRIGGER IF NOT EXISTS videos_ad AFTER DELETE ON videos BEGIN
+                INSERT INTO videos_fts(videos_fts, rowid, youtube_id, title, transcript)
+                VALUES ('delete', old.id, old.youtube_id, old.title, old.transcript);
+            END;
+            CREATE TRIGGER IF NOT EXISTS videos_au AFTER UPDATE OF youtube_id, title, transcript ON videos BEGIN
+                INSERT INTO videos_fts(videos_fts, rowid, youtube_id, title, transcript)
+                VALUES ('delete', old.id, old.youtube_id, old.title, old.transcript);
+                INSERT INTO videos_fts(rowid, youtube_id, title, transcript)
+                VALUES (new.id, new.youtube_id, new.title, new.transcript);
+            END;
+            INSERT INTO videos_fts(videos_fts) VALUES ('rebuild');
+            COMMIT;
+            """
+        )
+    finally:
+        conn.close()
 
 
 def _atomic_write_json(path: Path, data: Any) -> None:
@@ -224,6 +260,7 @@ class IngestEngine:
         if not self.db_path.exists():
             ensure_db_schema(self.db_path)
 
+        self.read_only = not start_writer
         self._writer_thread: threading.Thread | None = None
         if start_writer:
             self._writer_thread = threading.Thread(
@@ -406,6 +443,8 @@ class IngestEngine:
                 conn.commit()
 
     def enqueue_ingest(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if self.read_only:
+            return {"ok": False, "error": "base_en_lecture_seule"}
         if isinstance(payload.get("items"), list):
             cnt = 0
             for it in payload["items"]:
@@ -435,6 +474,8 @@ class IngestEngine:
         }
 
     def enqueue_skip(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if self.read_only:
+            return {"ok": False, "error": "base_en_lecture_seule"}
         vid = str(payload.get("youtube_id") or payload.get("id") or "").strip()
         if not vid:
             return {"ok": False, "error": "missing_youtube_id"}

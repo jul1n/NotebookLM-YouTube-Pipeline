@@ -13,18 +13,22 @@ import os
 import queue
 import re
 import sqlite3
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HOST = "127.0.0.1"
 PORT = 8766
-DB_PATH = r"C:\Users\Julien\AppData\Local\Packages\OpenAI.Codex_2p2nqsd0c76g0\LocalCache\Local\NotebookLM-Pipeline\366c7d45cc28\PIPELINE_V15.db"
-PROJECT_ROOT = r"h:\Mon Drive\42.Projets & technique\NotebookLM\NotebookLM"
+DB_PATH = ""  # lu dans DATABASE/local-runtime.json au démarrage
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TRANSCRIPTS_DIR = os.path.join(PROJECT_ROOT, "assets", "transcripts")
 BACKUP_JSONL = os.path.join(PROJECT_ROOT, "DATABASE", "live_ingest_backup.jsonl")
 SKIPPED_JSON = os.path.join(PROJECT_ROOT, "DATABASE", "permanently_skipped.json")
-LOCAL_SPOOL = r"C:\Users\Julien\AppData\Local\Temp\nlm_ingest_spool.jsonl"
+LOCAL_SPOOL = os.path.join(tempfile.gettempdir(), "nlm_ingest_spool.jsonl")
+# Seuls YouTube et l'extension Tampermonkey peuvent envoyer ; tout autre site est refusé.
+ALLOWED_ORIGINS = {"https://www.youtube.com", "https://youtube.com", "https://m.youtube.com"}
+EXTENSION_ORIGINS = ("chrome-extension://", "moz-extension://", "safari-web-extension://")
 
 FR_TIME_RE = re.compile(
     r"(?im)^\s*(?:\d+\s+heures?,?\s*)?(?:\d+\s+minutes?,?\s*)?(?:et\s+)?\d+\s+secondes?\s*$"
@@ -216,14 +220,24 @@ def _write_skip(conn: sqlite3.Connection, item: dict):
 
 
 class IngestHandler(BaseHTTPRequestHandler):
+    def _allowed(self) -> bool:
+        host = (self.headers.get("Host") or "").lower()
+        origin = (self.headers.get("Origin") or "").lower()
+        return host in {f"127.0.0.1:{PORT}", f"localhost:{PORT}"} and (
+            not origin or origin in ALLOWED_ORIGINS or origin.startswith(EXTENSION_ORIGINS)
+        )
+
     def _send(self, code: int, payload: dict):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        origin = self.headers.get("Origin") or ""
+        if origin.lower() in ALLOWED_ORIGINS:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
         self.end_headers()
         self.wfile.write(body)
 
@@ -242,6 +256,9 @@ class IngestHandler(BaseHTTPRequestHandler):
             self._send(404, {"ok": False, "error": "not_found"})
 
     def do_POST(self):
+        if not self._allowed():
+            self._send(403, {"ok": False, "error": "origine_refusee"})
+            return
         if self.path not in ("/ingest", "/skip"):
             self._send(404, {"ok": False, "error": "not_found"})
             return
@@ -281,7 +298,16 @@ class IngestHandler(BaseHTTPRequestHandler):
         pass
 
 
+def _database_path() -> str:
+    config = os.path.join(PROJECT_ROOT, "DATABASE", "local-runtime.json")
+    if os.environ.get("RAG_DB_PATH"):
+        return os.environ["RAG_DB_PATH"]
+    with open(config, encoding="utf-8-sig") as f:
+        return json.load(f)["DatabasePath"]
+
+
 if __name__ == "__main__":
+    DB_PATH = _database_path()
     threading.Thread(target=_writer_loop, daemon=True).start()
     server = ThreadingHTTPServer((HOST, PORT), IngestHandler)
     print(f"[INGEST-ASYNC] Listening on http://{HOST}:{PORT} (DB: {DB_PATH})", flush=True)

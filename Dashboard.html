@@ -700,6 +700,11 @@
             renderSettings();
         }
 
+        // Neutralise un texte avant de l'insérer dans la page ; jsArg le prépare pour un attribut onclick.
+        const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+        const jsArg = (v) => esc(JSON.stringify(v ?? ""));
+        const PAR_LE_MENU = "Cette page ne lance rien elle-même. Ouvrez MASTER-COMMANDER-v15.ps1 dans PowerShell pour lancer cette action.";
+
         function switchTab(tab) {
             document.querySelectorAll('.tab-content').forEach(c => c.style.display = 'none');
             document.getElementById('tab-' + tab).style.display = 'block';
@@ -744,16 +749,16 @@
 
             tbody.innerHTML = data.Candidates.map(c => {
                 const actionBtn = c.SafeToPurge ? 
-                    `<button class="btn btn-primary" style="padding: 4px 10px; font-size: 0.75rem; background: var(--danger); color: #fff;" onclick="purgeFile('${c.Path}')">Purger</button>` : 
+                    `<button class="btn btn-primary" style="padding: 4px 10px; font-size: 0.75rem; background: var(--danger); color: #fff;" onclick="purgeFile(${jsArg(c.Path)})">Purger</button>` : 
                     `<button class="btn btn-close" style="padding: 4px 10px; font-size: 0.75rem; cursor: not-allowed;" disabled>Transcriptor manquant</button>`;
                 
                 return `
                     <tr>
-                        <td style="font-weight: 500; font-size: 0.85rem; color: var(--text-main);">${c.FileName}</td>
-                        <td style="font-family: monospace;">${c.SizeMB} MB</td>
+                        <td style="font-weight: 500; font-size: 0.85rem; color: var(--text-main);">${esc(c.FileName)}</td>
+                        <td style="font-family: monospace;">${esc(c.SizeMB)} MB</td>
                         <td>
                             <span style="font-weight: 600; font-size: 0.8rem; color: ${c.SafeToPurge ? 'var(--success)' : 'var(--warning)'}">
-                                ${c.SafeToPurge ? '✔ Retranscrit (' + c.TranscriptLen + ' chars)' : '⚠ En attente (' + c.DbStatus + ')'}
+                                ${c.SafeToPurge ? '✔ Retranscrit (' + esc(c.TranscriptLen) + ' chars)' : '⚠ En attente (' + esc(c.DbStatus) + ')'}
                             </span>
                         </td>
                         <td>${actionBtn}</td>
@@ -785,19 +790,19 @@
             toPublishContainer.innerHTML = toPublish.map(v => `
                 <div style="padding: 10px; border-bottom: 1px solid var(--glass-border); font-size: 0.85rem; display: flex; justify-content: space-between; align-items: center;">
                     <div style="flex: 1;">
-                        <div style="font-weight: 600; color: var(--text-main);">${v.title}</div>
-                        <div style="color: var(--text-muted); font-size: 0.75rem;">${v.channel} • ${v.youtube_id}</div>
+                        <div style="font-weight: 600; color: var(--text-main);">${esc(v.title)}</div>
+                        <div style="color: var(--text-muted); font-size: 0.75rem;">${esc(v.channel)} • ${esc(v.youtube_id)}</div>
                     </div>
                     <span class="result-tag" style="background: ${v.status === 'RETRY_429' ? 'rgba(239, 68, 68, 0.1)' : 'rgba(0, 210, 255, 0.1)'}; color: ${v.status === 'RETRY_429' ? 'var(--danger)' : 'var(--accent-blue)'}">
-                        ${v.status}
+                        ${esc(v.status)}
                     </span>
                 </div>
             `).join('') || '<div style="padding: 20px; color: var(--text-muted);">Aucune vidéo en attente de récupération.</div>';
             
             publishedContainer.innerHTML = noSubs.map(v => `
                 <div style="padding: 10px; border-bottom: 1px solid var(--glass-border); font-size: 0.85rem;">
-                    <div style="font-weight: 600; color: var(--text-main);">${v.title}</div>
-                    <div style="color: var(--text-muted); font-size: 0.75rem;">${v.channel} • ${v.youtube_id}</div>
+                    <div style="font-weight: 600; color: var(--text-main);">${esc(v.title)}</div>
+                    <div style="color: var(--text-muted); font-size: 0.75rem;">${esc(v.channel)} • ${esc(v.youtube_id)}</div>
                 </div>
             `).join('') || '<div style="padding: 20px; color: var(--text-muted);">Aucune vidéo sans sous-titres détectée.</div>';
         }
@@ -855,32 +860,30 @@
                 const transcriptBadge = hasTranscript ? '<span class="result-tag" style="background: rgba(16, 185, 129, 0.1); color: var(--success);">✔ Transcrit</span>' : '';
                 
                 return `
-                <div class="result-item" onclick='openModal(${JSON.stringify(item).replace(/'/g, "&apos;")})'>
+                <div class="result-item" onclick="openModal(${jsArg(item)})">
                     <div class="result-header">
-                        <div class="result-title">${item.title || "Sans Titre"}</div>
+                        <div class="result-title">${esc(item.title || "Sans Titre")}</div>
                         <div style="display: flex; gap: 8px;">
                             ${transcriptBadge}
-                            <div class="result-tag" onclick="filterByChannel('${item.channel}')" style="cursor:pointer">${item.channel || "Inconnu"}</div>
+                            <div class="result-tag" onclick="event.stopPropagation(); filterByChannel(${jsArg(item.channel)})" style="cursor:pointer">${esc(item.channel || "Inconnu")}</div>
                         </div>
                     </div>
                     <div class="result-meta">
-                        <span>📅 ${formatDate(item.upload_date)}</span>
+                        <span>📅 ${esc(formatDate(item.upload_date))}</span>
                         ${item.duration > 0 ? `<span>⏱️ ${Math.round(item.duration / 60)} min</span>` : ''}
                         <span style="color: var(--success)">SUCCESS</span>
                     </div>
-                    <div class="result-snippet">${item.transcript || "Aucune retranscription disponible..."}</div>
+                    <div class="result-snippet">${esc(item.transcript || "Aucune retranscription disponible...").replace(/&lt;(\/?)b&gt;/g, "<$1b>")}</div>
                 </div>
             `}).join('');
         }
 
         function highlightText(text, query) {
-            if (!query || query.length < 3) return text;
-            try {
-                const regex = new RegExp(`(${query})`, 'gi');
-                return text.replace(regex, '<mark style="background: var(--accent-blue); color: #000; border-radius: 4px; padding: 0 2px;">$1</mark>');
-            } catch (e) {
-                return text;
-            }
+            if (!query || query.length < 3) return esc(text);
+            const mot = new RegExp(`(${query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")})`, 'gi');
+            return String(text).split(mot).map((part, i) => i % 2
+                ? `<mark style="background: var(--accent-blue); color: #000; border-radius: 4px; padding: 0 2px;">${esc(part)}</mark>`
+                : esc(part)).join('');
         }
 
         function sortHealth(col) {
@@ -910,20 +913,20 @@
                 
                 return `
                     <tr>
-                        <td style="font-weight: 600; color: var(--text-main);">${item.Chaine}</td>
-                        <td><span style="color: ${statusColor}; font-weight: 700; font-size: 0.8rem;">${item.Status || 'INCONNU'}</span></td>
+                        <td style="font-weight: 600; color: var(--text-main);">${esc(item.Chaine)}</td>
+                        <td><span style="color: ${statusColor}; font-weight: 700; font-size: 0.8rem;">${esc(item.Status || 'INCONNU')}</span></td>
                         <td>
                             <div style="display: flex; align-items: center; gap: 10px;">
-                                <div class="progress-bar" style="width: 80px;"><div class="progress-fill" style="width: ${item.Success_Rate}; background: ${statusColor}"></div></div>
-                                <span style="font-size: 0.85rem; font-weight: 600;">${item.Success_Rate}</span>
+                                <div class="progress-bar" style="width: 80px;"><div class="progress-fill" style="width: ${esc(item.Success_Rate)}; background: ${statusColor}"></div></div>
+                                <span style="font-size: 0.85rem; font-weight: 600;">${esc(item.Success_Rate)}</span>
                             </div>
                         </td>
-                        <td style="font-family: monospace;">${item.Total_Local || 0}</td>
-                        <td style="font-family: monospace; color: var(--text-muted);">${item.Total_YouTube || 0}</td>
-                        <td style="color: var(--warning); font-weight: 600; cursor: pointer; text-decoration: underline;" onclick="showList('${item.Chaine}', 'Missing')">${item.Missing_Count || 0}</td>
-                        <td style="color: #60a5fa;">${item.Retry_429_Count || 0}</td>
-                        <td style="color: #f87171; font-weight: 600; cursor: pointer; text-decoration: underline;" onclick="showList('${item.Chaine}', 'NoSubs')">${item.NoSubs_Count || 0}</td>
-                        <td style="color: #fb923c; font-weight: 600; cursor: pointer; text-decoration: underline;" onclick="showList('${item.Chaine}', 'Premium')">${item.Premium_Count || 0}</td>
+                        <td style="font-family: monospace;">${esc(item.Total_Local || 0)}</td>
+                        <td style="font-family: monospace; color: var(--text-muted);">${esc(item.Total_YouTube || 0)}</td>
+                        <td style="color: var(--warning); font-weight: 600; cursor: pointer; text-decoration: underline;" onclick="showList(${jsArg(item.Chaine)}, 'Missing')">${esc(item.Missing_Count || 0)}</td>
+                        <td style="color: #60a5fa;">${esc(item.Retry_429_Count || 0)}</td>
+                        <td style="color: #f87171; font-weight: 600; cursor: pointer; text-decoration: underline;" onclick="showList(${jsArg(item.Chaine)}, 'NoSubs')">${esc(item.NoSubs_Count || 0)}</td>
+                        <td style="color: #fb923c; font-weight: 600; cursor: pointer; text-decoration: underline;" onclick="showList(${jsArg(item.Chaine)}, 'Premium')">${esc(item.Premium_Count || 0)}</td>
                     </tr>
                 `;
             }).join('');
@@ -946,10 +949,10 @@
             const listHtml = list.map(v => `
                 <div style="padding: 6px 12px; border-bottom: 1px solid rgba(255,255,255,0.05); display: flex; justify-content: space-between; align-items: center; font-size: 0.85rem;">
                     <div style="display: flex; gap: 15px; align-items: center; flex: 1; overflow: hidden;">
-                        <span style="color: var(--text-muted); font-family: monospace; font-size: 0.7rem; min-width: 90px; opacity: 0.7;">${v.id}</span>
-                        <span style="color: var(--text-main); font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">${v.t}</span>
+                        <span style="color: var(--text-muted); font-family: monospace; font-size: 0.7rem; min-width: 90px; opacity: 0.7;">${esc(v.id)}</span>
+                        <span style="color: var(--text-main); font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">${esc(v.t)}</span>
                     </div>
-                    <a href="https://youtube.com/watch?v=${v.id}" target="_blank" style="color: var(--accent-blue); text-decoration: none; font-size: 0.65rem; font-weight: 700; padding: 2px 8px; border: 1px solid rgba(0, 210, 255, 0.2); border-radius: 4px; transition: all 0.2s;">VOIR</a>
+                    <a href="https://youtube.com/watch?v=${encodeURIComponent(v.id)}" target="_blank" style="color: var(--accent-blue); text-decoration: none; font-size: 0.65rem; font-weight: 700; padding: 2px 8px; border: 1px solid rgba(0, 210, 255, 0.2); border-radius: 4px; transition: all 0.2s;">VOIR</a>
                 </div>
             `).join('');
             
@@ -976,14 +979,14 @@
                 return `
                 <div class="stat-card" style="display: flex; justify-content: space-between; align-items: center; padding: 15px 24px; border-left: 4px solid ${item.Total_Local > 0 ? 'var(--success)' : 'var(--glass-border)'}">
                     <div>
-                        <div style="font-weight: 700; color: var(--text-main); font-size: 1.1rem;">${item.Chaine}</div>
+                        <div style="font-weight: 700; color: var(--text-main); font-size: 1.1rem;">${esc(item.Chaine)}</div>
                         <div style="font-size: 0.85rem; color: var(--text-muted); margin-top: 4px;">
-                            <span style="color: var(--accent-blue); font-weight: 600;">${item.Total_Local}</span> vidéos • 
+                            <span style="color: var(--accent-blue); font-weight: 600;">${esc(item.Total_Local)}</span> vidéos • 
                             <span style="color: var(--accent-purple); font-weight: 600;">${(words / 1000).toFixed(0)}k</span> mots • 
                             <span style="color: var(--warning); font-weight: 600;">${packs}</span> packs à générer
                         </div>
                     </div>
-                    <button class="btn btn-primary" onclick="alert('Génération du pack pour ${item.Chaine} lancée...')">Générer Pack</button>
+                    <button class="btn btn-primary" onclick="alert(PAR_LE_MENU)">Générer Pack</button>
                 </div>
             `}).join('');
 
@@ -1000,9 +1003,9 @@
                 <div class="stat-card" style="grid-column: span 2;">
                     <div class="stat-label">Actions de Synchronisation</div>
                     <div style="display: flex; gap: 10px; margin-top: 15px;">
-                        <button class="btn btn-primary" onclick="alert('Scan YouTube lancé...')">Sync Complète</button>
-                        <button class="btn btn-secondary" onclick="alert('Nettoyage 429 lancé...')">Forcer Retry 429</button>
-                        <button class="btn btn-secondary" onclick="alert('Audit lancé...')">Lancer Audit Santé</button>
+                        <button class="btn btn-primary" onclick="alert(PAR_LE_MENU)">Sync Complète</button>
+                        <button class="btn btn-secondary" onclick="alert(PAR_LE_MENU)">Forcer Retry 429</button>
+                        <button class="btn btn-secondary" onclick="alert(PAR_LE_MENU)">Lancer Audit Santé</button>
                     </div>
                 </div>
                 <div class="stat-card">
@@ -1011,7 +1014,7 @@
                 </div>
                 <div class="stat-card">
                     <div class="stat-label">Intégrité</div>
-                    <button class="btn btn-secondary" style="width: 100%; margin-top: 15px;" onclick="alert('Correction encodage lancée...')">Réparer Titres/Dates</button>
+                    <button class="btn btn-secondary" style="width: 100%; margin-top: 15px;" onclick="alert(PAR_LE_MENU)">Réparer Titres/Dates</button>
                 </div>
             `;
         }
@@ -1022,9 +1025,9 @@
             
             tbody.innerHTML = GLOBAL_STATS.channelsConfig.map(c => `
                 <tr>
-                    <td style="font-weight: 600; color: var(--text-main);">${c.Prefixe}</td>
-                    <td><span class="result-tag">${c.Langue}</span></td>
-                    <td style="font-family: monospace; font-size: 0.85rem; color: var(--text-muted);">${c.URL}</td>
+                    <td style="font-weight: 600; color: var(--text-main);">${esc(c.Prefixe)}</td>
+                    <td><span class="result-tag">${esc(c.Langue)}</span></td>
+                    <td style="font-family: monospace; font-size: 0.85rem; color: var(--text-muted);">${esc(c.URL)}</td>
                 </tr>
             `).join('');
         }
@@ -1103,13 +1106,13 @@
             if (!HEALTH_DATA) return;
             
             container.innerHTML = HEALTH_DATA.map(item => `
-                <div class="stat-card" style="cursor: pointer; min-height: 120px;" onclick="filterByChannel('${item.Chaine}')">
-                    <div class="stat-label">${item.Chaine}</div>
+                <div class="stat-card" style="cursor: pointer; min-height: 120px;" onclick="filterByChannel(${jsArg(item.Chaine)})">
+                    <div class="stat-label">${esc(item.Chaine)}</div>
                     <div class="stat-value" style="font-size: 1.1rem; margin-top: 10px;">
-                        ${item.Total_Local || 0} <span style="font-size: 0.8rem; color: var(--text-muted);">/ ${item.Total_YouTube || 0} vidéos</span>
+                        ${esc(item.Total_Local || 0)} <span style="font-size: 0.8rem; color: var(--text-muted);">/ ${esc(item.Total_YouTube || 0)} vidéos</span>
                     </div>
                     <div style="margin-top: 10px; font-size: 0.8rem; font-weight: 600; color: ${parseInt(item.Success_Rate) > 95 ? 'var(--success)' : 'var(--warning)'}">
-                        ${item.Success_Rate || '0%'} synchronisé
+                        ${esc(item.Success_Rate || '0%')} synchronisé
                     </div>
                 </div>
             `).join('');

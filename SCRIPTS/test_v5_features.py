@@ -183,7 +183,7 @@ class TestV5HttpRoutes(unittest.TestCase):
         with urllib.request.urlopen(self._url("/tampermonkey/notebooklm-universal.user.js"), timeout=5) as r:
             js = r.read().decode("utf-8")
             self.assertIn("application/javascript", r.headers.get("Content-Type", ""))
-        self.assertIn("@version      5.0", js)
+        self.assertIn("@version      5.1", js)
         self.assertIn("/api/queue", js)
 
         # 3. /api/queue with YouTube Origin CORS header allowed on localhost
