@@ -106,7 +106,8 @@ class RagService:
         self.model_name = model_name
         self.auth_token = auth_token.strip()
 
-        self.external_paths = bool(db_path or vector_dir)
+        # Un index fourni de l'extérieur (VPS) est en lecture seule ; une base seule (Docker) reste modifiable.
+        self.external_paths = bool(vector_dir)
         if db_path and vector_dir:
             self.db_path = db_path
             self.local_root = Path(os.environ.get("RAG_STATE_DIR", vector_dir.parent.parent))
@@ -119,6 +120,8 @@ class RagService:
 
         if not self.db_path.exists():
             ing_mod.ensure_db_schema(self.db_path)
+        elif not self.external_paths:
+            ing_mod.ensure_search_table(self.db_path)
 
         self.config_path = self.local_root / "rag_web_config.json"
         self.ingest = ing_mod.IngestEngine(

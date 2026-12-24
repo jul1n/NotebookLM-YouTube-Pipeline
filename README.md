@@ -26,13 +26,17 @@ Transformez vos chaînes YouTube préférées en **base de connaissances interro
 3. **Vectoriser & Interroger** :
    - Onglet **Paramètres & Synchro** → cliquez **Synchroniser les nouvelles vidéos**, choisissez votre LLM (Ollama local ou clé gratuite Groq / Gemini / OpenRouter), puis posez vos questions dans **Interroger** !
 
-### Option 2 — Docker / VPS (partage sécurisé)
+### Option 2 — Docker
 ```bash
 cp .env.example .env
 # Renseignez RAG_AUTH_TOKEN (et vos clés LLM optionnelles) dans .env
 docker compose up -d --build
 ```
-L'interface est protégée par jeton `Bearer` (`RAG_AUTH_TOKEN`).
+L'interface est protégée par jeton `Bearer` (`RAG_AUTH_TOKEN`) et ne répond que sur l'ordinateur qui l'héberge (http://127.0.0.1:8765). Pour y accéder à distance, placez devant elle un serveur HTTPS (Caddy ou Nginx) : sans lui, le jeton circulerait en clair.
+
+## Avant d'utiliser YouTube
+- Les conditions d'utilisation de YouTube limitent l'accès automatisé et la copie de ses contenus. Vérifiez que votre usage est permis, et ne redistribuez pas les transcriptions d'autrui.
+- Le pipeline en ligne de commande utilise par défaut les cookies de votre navigateur, donc votre compte Google. Des demandes trop nombreuses peuvent entraîner un blocage temporaire, voire une restriction du compte : gardez un rythme modéré ou utilisez un compte à part.
 
 ---
 
@@ -51,3 +55,6 @@ python -m unittest discover -s SCRIPTS -p "test_*.py" -v
 ```
 
 > Les cookies, bases personnelles, médias et clés API ne doivent jamais être poussés sur GitHub.
+
+## Licence
+Code publié sous [licence MIT](LICENSE). Elle ne couvre ni les vidéos ni leurs transcriptions.

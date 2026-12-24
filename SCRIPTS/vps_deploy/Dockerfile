@@ -10,9 +10,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-RUN pip install --no-cache-dir fastembed usearch numpy
+RUN pip install --no-cache-dir "fastembed>=0.10,<0.11" "usearch>=2.26,<3" "numpy>=2.1,<3"
 
-COPY vector_rag.py rag_web_app.py llm_router.py summarize_corpus.py /app/
+COPY vector_rag.py rag_web_app.py llm_router.py summarize_corpus.py ingest_engine.py /app/
 
 EXPOSE 8765
 

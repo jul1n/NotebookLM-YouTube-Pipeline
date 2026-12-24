@@ -4,7 +4,8 @@ services:
     container_name: notebooklm-rag
     restart: unless-stopped
     ports:
-      - "8765:8765"
+      # Cet ordinateur seulement. Pour un accès distant, placez un serveur HTTPS (Caddy, Nginx) devant.
+      - "127.0.0.1:8765:8765"
     env_file:
       - .env
     environment:
