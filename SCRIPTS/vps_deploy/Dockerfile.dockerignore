@@ -3,3 +3,4 @@
 !rag_web_app.py
 !llm_router.py
 !summarize_corpus.py
+!ingest_engine.py

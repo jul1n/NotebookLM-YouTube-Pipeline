@@ -9,11 +9,15 @@ jobs:
   essais:
     runs-on: windows-latest
     timeout-minutes: 15
+    env: # chemin complet : le dossier temporaire habituel y est abrégé (RUNNER~1)
+      TEMP: D:\a\essais-tmp
+      TMP: D:\a\essais-tmp
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
+      - run: mkdir D:\a\essais-tmp
       - run: pip install -r requirements.txt
       - run: python -X utf8 -m unittest discover -s SCRIPTS -p "test_*.py"
   docker:
