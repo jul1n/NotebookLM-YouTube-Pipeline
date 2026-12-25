@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Vos vidéos passent sous presse : de YouTube à NotebookLM</title>
+<meta name="description" content="Un programme libre récupère les sous-titres de vos chaînes YouTube, retire les lignes en double, les garde sur votre ordinateur et les découpe en fichiers pour NotebookLM. Démonstration interactive.">
+<meta name="theme-color" content="#dfe2e1">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="canonical" href="https://jul1n.github.io/NotebookLM-YouTube-Pipeline/">
+<meta property="og:type" content="website">
+<meta property="og:locale" content="fr_FR">
+<meta property="og:title" content="Vos vidéos passent sous presse">
+<meta property="og:description" content="Une imprimerie en 3D où passent de vrais documents : sous-titres nettoyés, textes gardés, packs prêts pour NotebookLM. Projet indépendant et libre.">
+<meta property="og:url" content="https://jul1n.github.io/NotebookLM-YouTube-Pipeline/">
+<meta property="og:image" content="https://jul1n.github.io/NotebookLM-YouTube-Pipeline/partage.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<script>document.documentElement.classList.add("js");try{if(localStorage.getItem("nlmpipe-theme")==="sombre")document.documentElement.dataset.theme="sombre"}catch(e){}</script>
+<link rel="stylesheet" href="style.css">
+<script src="page.js" type="module"></script>
+</head>
+<body>
+<a class="saut" href="#pupitre">Aller aux commandes de la presse</a>
+<header>
+  <a class="marque" href="#haut">NotebookLM YouTube Pipeline</a>
+  <nav aria-label="Navigation principale">
+    <a href="#nettoyage">Épreuves</a>
+    <a href="#installer">Installer</a>
+    <a href="https://github.com/jul1n/NotebookLM-YouTube-Pipeline">Code source</a>
+    <button type="button" id="theme" class="avec-js">Thème sombre</button>
+  </nav>
+</header>
+
+<main id="haut">
+  <section class="atelier" id="atelier" aria-labelledby="titre">
+    <div class="plateau" id="plateau">
+      <div class="scene" id="scene"><img class="repli" src="images/atelier.webp" width="1200" height="640" alt="La presse en 3D : des documents anciens suspendus à un fil, une bande de papier en S, des machines et des paquets de textes"></div>
+      <div class="tete" id="tete">
+        <h1 id="titre">Vos vidéos passent sous presse</h1>
+        <p>Le programme récupère les sous-titres de vos chaînes YouTube, retire les lignes en double, garde les textes sur votre ordinateur et les découpe en fichiers à déposer dans NotebookLM.</p>
+      </div>
+      <div class="plaques avec-js" id="plaques">
+        <div class="plaque p1">
+          <label for="duree">Écarter sous <output id="v-duree">1 min</output></label>
+          <input type="range" id="duree" min="0" max="5" value="0">
+          <label for="video">Feuille à envoyer</label>
+          <div class="ligne"><select id="video"></select><button type="button" id="envoyer">Envoyer</button></div>
+        </div>
+        <div class="plaque p2">
+          <span class="nom" id="n-panne">Et si YouTube dit non ?</span>
+          <button type="button" id="panne" aria-describedby="n-panne">Provoquer un refus</button>
+        </div>
+        <form class="plaque p3" id="phrase-form">
+          <label for="phrase">Imprimer votre phrase</label>
+          <input id="phrase" maxlength="110" autocomplete="off" value="Je parle, le texte défile, et chaque ligne revient deux fois à l’écran">
+          <button>Mettre sous presse</button>
+        </form>
+        <div class="plaque p4">
+          <label for="limite">Couper les packs à <output id="v-limite">4 000 mots</output></label>
+          <input type="range" id="limite" min="0" max="8" value="3">
+          <div class="ligne"><button type="button" id="gauche" aria-label="Tourner la vue à gauche">←</button><button type="button" id="droite" aria-label="Tourner la vue à droite">→</button><button type="button" id="vider">Vider</button></div>
+        </div>
+      </div>
+      <div class="pupitre avec-js" id="pupitre">
+        <p id="etat" role="status">Décrochez une feuille et posez-la sur la bande.</p>
+        <div class="touches"><button type="button" id="lancer" class="fort">Lancer la presse</button><button type="button" id="reglages" aria-expanded="false" aria-controls="plaques">Réglages</button></div>
+      </div>
+      <ol class="etapes" id="etapes">
+        <li><h2>Une feuille entre</h2><p>Voici la Déclaration des droits de l’homme, dans l’imprimé de 1789. Imaginez-la lue dans une vidéo : 850 mots, environ six minutes. Sous 60 secondes, le programme écarterait la vidéo.</p></li>
+        <li><h2>La vidéo devient lignes</h2><p>Une seule langue est prise : le français d’abord, sinon l’anglais. Les sous-titres écrits à la main passent avant les automatiques. L’image et le son ne sont pas téléchargés.</p></li>
+        <li><h2>Les copies tombent</h2><p>Les sous-titres automatiques réaffichent chaque ligne pendant que la suivante arrive. Ici, treize lignes reçues pour cinq vraies. Le nettoyage laisse tomber le reste.</p></li>
+        <li><h2>Le texte est gardé</h2><p>Il rejoint une base SQLite sur votre ordinateur. Le fichier d’origine est conservé, compressé, avec son empreinte : on peut refaire le nettoyage sans rappeler YouTube.</p></li>
+        <li><h2>Le paquet est prêt</h2><p>Les textes d’une même chaîne sont réunis, avec le titre et le lien de chaque vidéo. Vous déposez ces fichiers vous-même dans NotebookLM.</p></li>
+      </ol>
+    </div>
+  </section>
+  <p class="legende">Les documents sont authentiques et leurs mots comptés sur le texte entier. Les chaînes qui les liraient sont imaginées, et les durées estimées à 150 mots par minute. Projet indépendant, sans lien avec YouTube, NotebookLM ni Google.</p>
+
+  <section class="suivi avec-js" aria-label="Résultats de la démonstration">
+    <div>
+      <h2>Bordereau de livraison</h2>
+      <ul id="packs"><li>Aucun pack pour l’instant. Lancez la presse.</li></ul>
+      <p class="petit">Noms et découpage suivent la règle du programme. Son réglage d’origine est de 495 000 mots par pack ; la démonstration commence à 4 000 pour montrer plusieurs fichiers. Le vrai programme écrit les packs en une fois, à la fin.</p>
+    </div>
+    <div>
+      <h2>Carnet du conducteur</h2>
+      <ol id="journal"><li>Rien encore.</li></ol>
+    </div>
+  </section>
+
+  <section class="epreuve" id="nettoyage" aria-labelledby="t-epreuve">
+    <div class="marbre">
+      <img src="images/ddhc-article-premier.webp" width="760" height="1403" loading="lazy" alt="Page 2 de l’imprimé de 1789 : fin du préambule et article premier de la Déclaration">
+      <div class="composition">
+        <h2 id="t-epreuve">Retirer les copies, pas les refrains</h2>
+        <p class="compte" id="compte">Reçu : 13 lignes. Gardé : 5.</p>
+        <ol id="galee"></ol>
+        <p class="sortie">Les hommes naissent et demeurent libres et égaux en droits. Les distinctions sociales ne peuvent être fondées que sur l’utilité commune.</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="essai avec-js" aria-labelledby="t-essai">
+    <div class="intro">
+      <h2 id="t-essai">À vous de corriger l’épreuve</h2>
+      <p>Une ligne n’est retirée que si les horaires prouvent un simple réaffichage. Un refrain vraiment chanté reste. Modifiez ce fichier ou collez le vôtre : la règle du programme s’applique ici même, rien n’est envoyé.</p>
+      <div class="choix"><button type="button" data-exemple="auto">Sous-titres automatiques</button><button type="button" data-exemple="refrain">Un vrai refrain</button><button type="button" data-exemple="court">Un cas raté</button></div>
+    </div>
+    <div class="deux">
+      <div><label for="vtt">Fichier reçu (VTT)</label><textarea id="vtt" rows="15" spellcheck="false"></textarea></div>
+      <div><h3 id="bilan">Texte gardé</h3><ul id="vues" tabindex="0" aria-label="Lignes lues, copies barrées"></ul><p id="propre"></p></div>
+    </div>
+  </section>
+
+  <figure class="rotative" id="rotative">
+    <div><img src="images/rotative.webp" width="1600" height="736" loading="lazy" alt="Gravure d’une grande presse rotative à journaux, avec ses étages de cylindres et ses bobines"></div>
+    <figcaption>Presse rotative de Hoe, <cite>Encyclopædia Britannica</cite>, 1911. Le programme est plus calme : il attend entre deux vidéos.</figcaption>
+  </figure>
+
+  <section class="refus" aria-labelledby="t-refus">
+    <div>
+      <h2 id="t-refus">Quand YouTube dit non</h2>
+      <p>À la réponse « trop de demandes », toute la file s’arrête, puis la même vidéo est redemandée. La pause double à chaque refus de suite.</p>
+      <div class="ligne avec-js"><button type="button" id="encore" class="fort">Refuser encore</button><button type="button" id="accepte">YouTube accepte</button></div>
+    </div>
+    <div class="cadran" aria-live="polite"><strong id="minutes">62 min</strong><span id="serie">au premier refus, jusqu’à 12 heures ensuite. Au troisième refus de suite, le lot s’arrête et vous décidez de la reprise.</span></div>
+    <dl>
+      <div><dt>Ni français ni anglais</dt><dd>La vidéo est mise de côté et réessayée après un, sept ou trente jours, selon son âge et les sous-titres trouvés.</dd></div>
+      <div><dt>Coupure de l’ordinateur</dt><dd>L’avancement du lot est écrit après chaque vidéo. Si une demande était en cours, le programme ne la rejoue pas seul et vous demande de vérifier.</dd></div>
+    </dl>
+  </section>
+
+  <section class="voies">
+    <div class="intro"><h2>Deux façons de remplir la base</h2><p>La presse montre la ligne de commande. Le tableau de bord local propose aussi une capture depuis votre navigateur.</p></div>
+    <div class="table" tabindex="0" role="region" aria-label="Comparaison des deux façons">
+    <table>
+      <thead><tr><td></td><th scope="col">Ligne de commande</th><th scope="col">Navigateur</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">Outil</th><td>Python et yt-dlp</td><td>Script Tampermonkey, sur les pages YouTube</td></tr>
+        <tr><th scope="row">Compte</th><td>Utilise par défaut les cookies de Firefox, donc votre session</td><td>Votre session ouverte dans le navigateur</td></tr>
+        <tr><th scope="row">Rythme</th><td>45 à 90 secondes entre deux vidéos</td><td>2 à 4 secondes, puis 3 minutes de pause toutes les 150 vidéos</td></tr>
+        <tr><th scope="row">Sans sous-titres</th><td>Nouvel essai plus tard</td><td>Quatre lectures ratées, puis la vidéo est écartée</td></tr>
+        <tr><th scope="row">En cas de panne</th><td>Pause, puis reprise de la même vidéo</td><td>Si l’application est fermée, les textes attendent dans le navigateur</td></tr>
+      </tbody>
+    </table>
+    </div>
+  </section>
+
+  <section class="installer" id="installer">
+    <div>
+      <h2>Installer</h2>
+      <ol>
+        <li>Installez Python 3.10 ou plus récent, puis téléchargez le <a href="https://github.com/jul1n/NotebookLM-YouTube-Pipeline">code source</a>.</li>
+        <li>Lancez <code>start.bat</code> sous Windows, ou <code>./start.sh</code> sous macOS et Linux.</li>
+        <li>Ouvrez <code>http://127.0.0.1:8765</code>, onglet « Chaînes &amp; Capture », et ajoutez une chaîne.</li>
+        <li>Générez les packs, puis déposez-les vous-même dans NotebookLM.</li>
+      </ol>
+      <p>Une configuration Docker est aussi fournie. Le <a href="https://github.com/jul1n/NotebookLM-YouTube-Pipeline#readme">mode d’emploi</a> donne les détails.</p>
+    </div>
+    <div>
+      <h2>À savoir avant</h2>
+      <ul>
+        <li><strong>Rien n’est envoyé à NotebookLM.</strong> Le programme écrit des fichiers texte ; il vous faut un compte NotebookLM pour les y déposer.</li>
+        <li><strong>yt-dlp s’installe à part.</strong> Il sert à découvrir les vidéos d’une chaîne et n’est pas dans la liste des dépendances.</li>
+        <li><strong>Français et anglais seulement</strong> en ligne de commande. La transcription du son est désactivée dans la configuration fournie.</li>
+        <li><strong>YouTube encadre l’accès automatisé et la copie.</strong> Vérifiez que votre usage est permis, gardez un rythme modéré et ne redistribuez pas les textes d’autrui. Un compte peut être limité.</li>
+        <li><strong>Interroger la base sans NotebookLM</strong> est possible : la recherche tourne sur votre ordinateur. Pour des réponses rédigées, il faut Ollama en local ou la clé d’un service en ligne, qui reçoit alors les extraits.</li>
+      </ul>
+    </div>
+  </section>
+</main>
+<footer>
+  <h2>Documents montrés</h2>
+  <p>Images issues de Wikimedia Commons, textes de Wikisource, dans le domaine public ou sous CC0 :
+  <a href="https://commons.wikimedia.org/wiki/File:D%C3%A9claration_des_Droits_de_l%27Homme.djvu">Déclaration des droits de l’homme, Assemblée nationale, 1789</a> (BnF) ;
+  <a href="https://commons.wikimedia.org/wiki/File:De_Gouges_-_Les_Droits_de_la_femme,_1791.djvu">Olympe de Gouges, Les Droits de la femme, 1791</a> (Gallica) ;
+  <a href="https://commons.wikimedia.org/wiki/File:L%27aurore._Deuxi%C3%A8me_ann%C3%A9e._Num%C3%A9ro_87._Jeudi_13_janvier_1898._J%27accuse._Paris_Mus%C3%A9es_20231001210027.jpg">L’Aurore, 13 janvier 1898, Émile Zola</a> (Paris Musées, CC0) ;
+  <a href="https://commons.wikimedia.org/wiki/File:La_Barre_de_Nanteuil_-_L%C3%A9gislation_de_l%E2%80%99Ile_de_la_R%C3%A9union,_tome_2,_1861.djvu">Décret du 27 avril 1848, recueil de La Barre de Nanteuil, 1861</a> ;
+  <a href="https://commons.wikimedia.org/wiki/File:Hugo_-_Actes_et_paroles_-_volume_2.djvu">Victor Hugo, Actes et paroles</a> et <a href="https://commons.wikimedia.org/wiki/File:Hugo_-_Les_Contemplations,_Nelson,_1856.djvu">Les Contemplations</a> ;
+  <a href="https://commons.wikimedia.org/wiki/File:Magna_Carta_(British_Library_Cotton_MS_Augustus_II.106).jpg">Magna Carta, 1215</a> (British Library) ;
+  <a href="https://commons.wikimedia.org/wiki/File:EB1911_Printing_-_Hoe%27s_Double_Octuple_Rotary_Machine.jpg">presse de Hoe, 1911</a>. Détails dans <a href="https://github.com/jul1n/NotebookLM-YouTube-Pipeline/blob/main/vitrine/CREDITS.md">CREDITS.md</a>.</p>
+  <p>Code sous <a href="https://github.com/jul1n/NotebookLM-YouTube-Pipeline/blob/main/LICENSE">licence MIT</a>, qui ne couvre ni les vidéos ni leurs transcriptions. YouTube et NotebookLM sont des marques de Google ; ce projet n’est ni affilié à Google ni approuvé par lui. Scène affichée avec <a href="vendor/three-LICENSE.txt">Three.js</a>. Cette page ne mesure pas votre visite.</p>
+</footer>
+</body>
+</html>
